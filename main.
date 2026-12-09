@@ -1,0 +1,4232 @@
+-- F3X moveset host v3
+-- Runs the Uhhhhhh moveset / dance modules on a LOCAL placeholder R6 character and mirrors it onto F3X
+-- blocks (limbs, accessories with their real meshes, and every effect part the modules create).
+--
+-- v3 changes:
+--   * Banisher & co. work: OnPlayerChatted is a real event now (the stub crashed Init, so Update broke).
+--   * The placeholder is rebuilt on every moveset switch (like the original), so flight/float never leaks.
+--   * Jump is "held" (Banisher's rocket boots need that) and read from space / mobile jump / gamepad.
+--   * All F3X blocks are non-solid and non-queryable on your client (no more platforms, no ray hits).
+--   * Effect blocks are pooled and pre-created, styles are cached and sent in parallel: fast shells,
+--     lasers and lightning replicate instead of being dropped.
+--   * Dances: missing .anim/.mp3 files are downloaded from the original project's repo, like the original does.
+--   * Real variations: every moveset/dance gets an "Opt" button that builds its Config menu.
+--   * Short move-button labels, ParticleEmitter auras become F3X Fire (or block flames), accessory meshes.
+--   * MECH mode: enter the Konami code while Banisher is active.
+--
+-- Credits: this is built on Uhhhhhh Reanimate.
+--   Code:  STEVETHEREALONE, BoredGal (mostly patches)
+--   GFX:   STEVETHEREALONE, AALib
+--   Music: Dubmood, 4mat, MASTER BOOT RECORD
+--   https://github.com/STEVE-916-create/Uhhhhhh
+-- The module files this loads (v_moveset*.lua, v_dance*.lua, d_hatsmap.lua), the animation file format and
+-- easing, and the hat positioning rules used below come from that project.
+--
+--[[
+MIT License
+Copyright (c) 2025 STEVETHEREALONE
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+]]
+--
+-- Put the "UhhhhhhReanim" folder from your zip into your executor's workspace folder first.
+-- Not included on purpose: fling / damage features (ReanimateFling does nothing, hitbox visuals are off,
+-- and the MECH weapons are visual only).
+--
+-- Console API:  local H = getgenv().F3XHost
+--   H.List()  H.UseMoveset("Banisher")  H.PlayDance("<label>")  H.SetScale(2)  H.StopDance()  H.StopAll()  H.Destroy()
+
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local TweenService = game:GetService("TweenService")
+local SoundService = game:GetService("SoundService")
+local UserInputService = game:GetService("UserInputService")
+local TextChatService = game:GetService("TextChatService")
+
+if getgenv().F3XHost then
+	pcall(getgenv().F3XHost.Destroy)
+	getgenv().F3XHost = nil
+end
+
+local plr = Players.LocalPlayer
+local char = plr.Character or plr.CharacterAdded:Wait()
+local realRoot = char:WaitForChild("HumanoidRootPart")
+local realHum = char:WaitForChild("Humanoid")
+local camera = workspace.CurrentCamera
+
+local MODULE_FILES = {
+	"UhhhhhhReanim/BuiltinModules/v_moveset1.lua",
+	"UhhhhhhReanim/BuiltinModules/v_moveset2.lua",
+	"UhhhhhhReanim/BuiltinModules/v_moveset3.lua",
+	"UhhhhhhReanim/BuiltinModules/v_dance1.lua",
+	"UhhhhhhReanim/BuiltinModules/v_dance2.lua",
+}
+
+---------------------------------------------------------------------
+-- Config
+---------------------------------------------------------------------
+local MAX_FX = 160         -- most effect parts mirrored at once
+local MAX_BLOCKS = 220     -- hard cap on effect blocks ever created
+local POOL_TARGET = { Normal = 60, Ball = 24, Cylinder = 10, Wedge = 16 } -- free blocks kept ready
+local MAX_INFLIGHT = 2     -- F3X batches allowed in flight at once
+-- Rate limits (also in the "Limits" menu section, or from the console: F3XHost.SetLimit("SendFPS", 30))
+local LIMITS = {
+	-- framerate: how many times per second block updates (moves, resizes, colours) are sent to F3X. 0 = every frame
+	SendFPS = 0,
+	-- block creation: how many new effect blocks may be created per second. 0 = no limit
+	CreatePerSec = 0,
+	-- block creation: how many create calls may be running at the same time
+	CreateParallel = 3,
+}
+local FX_MESHES = true     -- copy file meshes onto effect blocks
+local SIZE_MIN, SIZE_MAX = 0.25, 8
+local ASSET_BASE = "https://raw.githubusercontent.com/STEVE-916-create/Uhhhhhh/main/content/"
+local KONAMI = { "U", "U", "D", "D", "L", "R", "L", "R", "B", "A" }
+-- press the movesets in this order to unlock the hidden SERPENT.
+-- numbers = position in the movesets list (1 = first), or use the moveset name as a string, e.g. { "Banisher", 2, 3 }
+local SERPENT_COMBO = { 1, 2, 3, 2, 1 }
+
+local scaleValue = 1
+local running = true
+local paused = false
+
+---------------------------------------------------------------------
+-- Log (console + on-screen)
+---------------------------------------------------------------------
+local logLines = {}
+local logLabel
+local function Log(...)
+	local parts = {}
+	for i = 1, select("#", ...) do parts[i] = tostring((select(i, ...))) end
+	local msg = table.concat(parts, " ")
+	print("[F3X host] " .. msg)
+	table.insert(logLines, msg)
+	while #logLines > 6 do table.remove(logLines, 1) end
+	if logLabel then logLabel.Text = table.concat(logLines, "\n") end
+end
+
+---------------------------------------------------------------------
+-- F3X remote layer
+---------------------------------------------------------------------
+local tool = char:FindFirstChild("Building Tools")
+if not tool then
+	tool = plr.Backpack:FindFirstChild("Building Tools")
+	if tool then
+		realHum:EquipTool(tool)
+		tool = char:WaitForChild("Building Tools", 3)
+	end
+end
+
+local ACTIONS = {
+	"CreatePart", "SyncResize", "SyncMove", "SyncColor", "SyncMaterial", "SyncCollision",
+	"CreateMeshes", "SyncMesh", "CreateDecorations", "SyncDecorate", "Remove",
+}
+local roots = {}
+for _, r in ipairs({ tool, game:GetService("ReplicatedStorage"), plr.Backpack, char }) do
+	if r then table.insert(roots, r) end
+end
+local Endpoint
+if tool then
+	local api = tool:FindFirstChild("SyncAPI")
+	Endpoint = api and api:FindFirstChild("ServerEndpoint")
+end
+local Named = {}
+for _, action in ipairs(ACTIONS) do
+	for _, root in ipairs(roots) do
+		for _, d in ipairs(root:GetDescendants()) do
+			if d.Name == action and (d:IsA("RemoteFunction") or d:IsA("RemoteEvent")) then
+				Named[action] = d
+				break
+			end
+		end
+		if Named[action] then break end
+	end
+end
+Log("F3X endpoint:", Endpoint and Endpoint:GetFullName() or "not found")
+
+local function call(action, ...)
+	local r = Named[action]
+	if r then
+		if r:IsA("RemoteFunction") then return r:InvokeServer(...) end
+		r:FireServer(...)
+		return nil
+	end
+	assert(Endpoint, "No remote for '" .. action .. "'")
+	return Endpoint:InvokeServer(action, ...)
+end
+
+local repWarned = {}
+local function rep(action, list)
+	if #list == 0 then return true end
+	local ok, res = pcall(call, action, list)
+	if not ok and not repWarned[action] then
+		repWarned[action] = true
+		Log(action .. " failed: " .. tostring(res))
+	end
+	return ok, res
+end
+
+-- runs the functions at the same time and waits for all of them
+local function runParallel(fns)
+	local n = #fns
+	if n == 0 then return end
+	local done, waiting = 0, false
+	local co = coroutine.running()
+	for _, f in ipairs(fns) do
+		task.spawn(function()
+			pcall(f)
+			done += 1
+			if waiting and done == n then task.spawn(co) end
+		end)
+	end
+	if done < n then
+		waiting = true
+		coroutine.yield()
+	end
+end
+
+local PARK = CFrame.new(0, workspace.FallenPartsDestroyHeight + 100, 0)
+local lastSent = setmetatable({}, { __mode = "k" }) -- last CFrame sent per block
+local blockStyle = setmetatable({}, { __mode = "k" }) -- what each pooled block currently looks like
+
+local function createPart(kind, cf)
+	local ok, result = pcall(call, "CreatePart", kind, cf, workspace)
+	if ok and typeof(result) == "Instance" then
+		-- non-solid and invisible to raycasts on YOUR client, so the blocks never act as a platform
+		pcall(function()
+			result.CanCollide = false
+			result.CanQuery = false
+			result.CanTouch = false
+		end)
+		task.spawn(rep, "SyncCollision", { { Part = result, CanCollide = false } })
+		return result
+	end
+	Log("CreatePart " .. kind .. (ok and (" returned " .. typeof(result)) or (" errored: " .. tostring(result))))
+	if kind ~= "Normal" then return createPart("Normal", cf) end
+end
+
+---------------------------------------------------------------------
+-- Rig blocks
+---------------------------------------------------------------------
+local LIMBS = {
+	Head          = { size = Vector3.new(2, 1, 1), rot = CFrame.new() },
+	Torso         = { size = Vector3.new(2, 1, 2), rot = CFrame.Angles(math.rad(90), 0, 0) },
+	["Left Arm"]  = { size = Vector3.new(2, 1, 1), rot = CFrame.Angles(0, 0, math.rad(90)) },
+	["Right Arm"] = { size = Vector3.new(2, 1, 1), rot = CFrame.Angles(0, 0, math.rad(90)) },
+	["Left Leg"]  = { size = Vector3.new(2, 1, 1), rot = CFrame.Angles(0, 0, math.rad(90)) },
+	["Right Leg"] = { size = Vector3.new(2, 1, 1), rot = CFrame.Angles(0, 0, math.rad(90)) },
+}
+local ORDER = { "Torso", "Head", "Left Arm", "Right Arm", "Left Leg", "Right Leg" }
+local function limbSize(name) return LIMBS[name].size * scaleValue end
+local blocks = {}
+
+---------------------------------------------------------------------
+-- Placeholder R6 character (what the modules animate). Rebuilt on every moveset switch.
+---------------------------------------------------------------------
+local figure, fHum, fRoot
+
+local function buildFigure(cf)
+	if figure then pcall(function() figure:Destroy() end) end
+	figure = Instance.new("Model")
+	figure.Name = "F3XFigure"
+
+	fHum = Instance.new("Humanoid")
+	fHum.Name = "Humanoid"
+	fHum.DisplayDistanceType = Enum.HumanoidDisplayDistanceType.None
+	fHum.RequiresNeck = false
+	fHum.BreakJointsOnDeath = false
+	fHum.UseJumpPower = true
+	fHum.WalkSpeed = 16
+	fHum.JumpPower = 50
+	fHum.MaxSlopeAngle = 89
+	fHum.HipHeight = 0
+	fHum.AutoRotate = true
+	fHum:SetStateEnabled(Enum.HumanoidStateType.Dead, false)
+	fHum.Parent = figure
+
+	local function mk(name, size, pos)
+		local p = Instance.new("Part")
+		p.Name = name
+		p.Size = size
+		p.Position = pos
+		p.Anchored = false
+		p.CanCollide = false
+		p.CanQuery = false
+		p.CanTouch = false
+		p.Transparency = 1
+		p.Parent = figure
+		return p
+	end
+	fRoot = mk("HumanoidRootPart", Vector3.new(2, 2, 1), Vector3.new(0, 0, 0))
+	local torso = mk("Torso", Vector3.new(2, 2, 1), Vector3.new(0, 0, 0))
+	local head = mk("Head", Vector3.new(2, 1, 1), Vector3.new(0, 1.5, 0))
+	local la = mk("Left Arm", Vector3.new(1, 2, 1), Vector3.new(-1.5, 0, 0))
+	local ra = mk("Right Arm", Vector3.new(1, 2, 1), Vector3.new(1.5, 0, 0))
+	local ll = mk("Left Leg", Vector3.new(1, 2, 1), Vector3.new(-0.5, -2, 0))
+	local rl = mk("Right Leg", Vector3.new(1, 2, 1), Vector3.new(0.5, -2, 0))
+	fRoot.CanCollide = true
+	figure.PrimaryPart = fRoot
+
+	local function motor(name, p0, p1, c0, c1)
+		local m = Instance.new("Motor6D")
+		m.Name = name
+		m.Part0, m.Part1 = p0, p1
+		m.C0, m.C1 = c0, c1
+		m.MaxVelocity = 0
+		m.Parent = p0
+	end
+	motor("RootJoint", fRoot, torso,
+		CFrame.new(0, 0, 0, -1, 0, 0, 0, 0, 1, 0, 1, 0), CFrame.new(0, 0, 0, -1, 0, 0, 0, 0, 1, 0, 1, 0))
+	motor("Neck", torso, head,
+		CFrame.new(0, 1, 0, -1, 0, 0, 0, 0, 1, 0, 1, 0), CFrame.new(0, -0.5, 0, -1, 0, 0, 0, 0, 1, 0, 1, 0))
+	motor("Left Shoulder", torso, la,
+		CFrame.new(-1, 0.5, 0, 0, 0, -1, 0, 1, 0, 1, 0, 0), CFrame.new(0.5, 0.5, 0, 0, 0, -1, 0, 1, 0, 1, 0, 0))
+	motor("Right Shoulder", torso, ra,
+		CFrame.new(1, 0.5, 0, 0, 0, 1, 0, 1, 0, -1, 0, 0), CFrame.new(-0.5, 0.5, 0, 0, 0, 1, 0, 1, 0, -1, 0, 0))
+	motor("Left Hip", torso, ll,
+		CFrame.new(-1, -1, 0, 0, 0, -1, 0, 1, 0, 1, 0, 0), CFrame.new(-0.5, 1, 0, 0, 0, -1, 0, 1, 0, 1, 0, 0))
+	motor("Right Hip", torso, rl,
+		CFrame.new(1, -1, 0, 0, 0, 1, 0, 1, 0, -1, 0, 0), CFrame.new(0.5, 1, 0, 0, 0, 1, 0, 1, 0, -1, 0, 0))
+
+	if scaleValue ~= 1 then pcall(function() figure:ScaleTo(scaleValue) end) end
+	figure:PivotTo(cf)
+	figure.Parent = workspace
+	return figure
+end
+
+---------------------------------------------------------------------
+-- Accessories ("hats": cannon, wings, sword, bullets...) as F3X blocks wearing the real meshes
+---------------------------------------------------------------------
+local ACC_SIZES = {
+	Gun = Vector3.new(5, 1, 1), Sword = Vector3.new(1, 6, 1),
+	LeftWing = Vector3.new(0.5, 5, 3), RightWing = Vector3.new(0.5, 5, 3),
+	Bullet = Vector3.new(1, 1, 1), GunAura = Vector3.new(4, 1, 4),
+}
+
+local AccSpecs = {}
+do
+	local ok, _, _, known = pcall(function()
+		return loadstring(readfile("UhhhhhhReanim/BuiltinModules/d_hatsmap.lua"))()
+	end)
+	if ok and type(known) == "table" then
+		for _, e in ipairs(known) do
+			if e.Group then
+				local cur = AccSpecs[e.Group]
+				if not cur or (e.Attachments and not cur.Attachments) then AccSpecs[e.Group] = e end
+			end
+		end
+	else
+		Log("could not read d_hatsmap.lua, accessory blocks are off")
+	end
+end
+
+local ATT_FALLBACK = {
+	RightShoulderAttachment = { "Right Arm", CFrame.new(0, 1, 0) },
+	RightGripAttachment = { "Right Arm", CFrame.new(0, -1, 0) },
+	LeftFootAttachment = { "Left Leg", CFrame.new(0, -1, 0) },
+	LeftShoulderAttachment = { "Left Arm", CFrame.new(0, 1, 0) },
+	LeftGripAttachment = { "Left Arm", CFrame.new(0, -1, 0) },
+	RootAttachment = { "HumanoidRootPart", CFrame.new(0, 0, 0) },
+	RightFootAttachment = { "Right Leg", CFrame.new(0, -1, 0) },
+	NeckAttachment = { "Torso", CFrame.new(0, 1, 0) },
+	BodyFrontAttachment = { "Torso", CFrame.new(0, 0, -0.5) },
+	BodyBackAttachment = { "Torso", CFrame.new(0, 0, 0.5) },
+	LeftCollarAttachment = { "Torso", CFrame.new(-1, 1, 0) },
+	RightCollarAttachment = { "Torso", CFrame.new(1, 1, 0) },
+	WaistFrontAttachment = { "Torso", CFrame.new(0, -1, -0.5) },
+	WaistCenterAttachment = { "Torso", CFrame.new(0, -1, 0) },
+	WaistBackAttachment = { "Torso", CFrame.new(0, -1, 0.5) },
+	HairAttachment = { "Head", CFrame.new(0, 0.6, 0) },
+	HatAttachment = { "Head", CFrame.new(0, 0.6, 0) },
+	FaceFrontAttachment = { "Head", CFrame.new(0, 0, -0.6) },
+	FaceCenterAttachment = { "Head", CFrame.new(0, 0, 0) },
+}
+
+local HatReanimator = {
+	Running = true, HasPermadeath = false, HasHatCollide = false,
+	HatCFrameOverride = {}, HatWeldOverride = {},
+}
+
+local function accessoryCFrame(group, withDefault)
+	local spec = AccSpecs[group]
+	if not spec or not figure then return nil end
+	local ov
+	for _, d in ipairs(HatReanimator.HatCFrameOverride) do
+		if not d.Disable and d.Group == group then ov = d break end
+	end
+	local limbName, c0, c1
+	if ov then
+		c1 = (spec.C1 or CFrame.identity) * (ov.C1 or CFrame.identity)
+		if ov.Limb then
+			limbName = ov.Limb
+			c0 = ov.C0 or ov.Offset or CFrame.identity
+		else
+			c0 = ov.C0 or ov.CFrame or CFrame.identity
+		end
+	elseif withDefault then
+		limbName, c0, c1 = spec.Limb, spec.C0 or CFrame.identity, spec.C1 or CFrame.identity
+	else
+		return nil
+	end
+	if limbName then
+		local limb = figure:FindFirstChild(limbName)
+		if not limb then return nil end
+		return limb.CFrame * c0 * c1:Inverse()
+	end
+	return c0 * c1:Inverse()
+end
+
+function HatReanimator.GetAttachmentCFrame(name)
+	for group, spec in pairs(AccSpecs) do
+		local att = spec.Attachments and spec.Attachments[name]
+		if att then
+			local cf = accessoryCFrame(group, true)
+			if cf then return cf * att end
+		end
+	end
+	local fb = ATT_FALLBACK[name]
+	if fb and figure then
+		local limb = figure:FindFirstChild(fb[1])
+		if limb then return limb.CFrame * fb[2] end
+	end
+	return fRoot and fRoot.CFrame or CFrame.identity
+end
+
+local accBlocks = {} -- [group] = block
+
+local function meshArg(id)
+	id = tostring(id or "")
+	if id == "" then return "" end
+	local n = id:match("[%?&]id=(%d+)") or id:match("rbxassetid://(%d+)") or id:match("^(%d+)$")
+	return n and ("rbxassetid://" .. n) or id
+end
+
+local function applyAccessoryMesh(group, block)
+	local spec = AccSpecs[group]
+	if not spec or not spec.MeshId or spec.MeshId == "" then return false end
+	local ok = rep("CreateMeshes", { { Part = block } })
+	if not ok then return false end
+	return (rep("SyncMesh", { {
+		Part = block,
+		MeshId = meshArg(spec.MeshId),
+		TextureId = meshArg(spec.TextureId),
+		Scale = Vector3.one * scaleValue,
+	} }))
+end
+
+local function initAccessories()
+	for group in pairs(AccSpecs) do
+		if not running then return end
+		local part = createPart("Normal", PARK)
+		if part then
+			accBlocks[group] = part
+			lastSent[part] = PARK
+			rep("SyncResize", { { Part = part, CFrame = PARK, Size = (ACC_SIZES[group] or Vector3.new(1, 1, 1)) * scaleValue } })
+			if not applyAccessoryMesh(group, part) then Log("no mesh for accessory " .. group .. " (plain block)") end
+		end
+	end
+end
+
+---------------------------------------------------------------------
+-- VFX mirror: pooled blocks, cached styles, parallel sends
+---------------------------------------------------------------------
+local fxLive = false
+local fxTrack = {}
+local fxSeen = setmetatable({}, { __mode = "k" })
+local fxState = setmetatable({}, { __mode = "k" })
+local fxPool = { Normal = {}, Ball = {}, Cylinder = {}, Wedge = {} }
+local fxPoolSet = setmetatable({}, { __mode = "k" })
+local fxActive, fxTotal = 0, 0
+local peTrack = {}
+
+local realInstance = Instance
+local InstanceWrapper = setmetatable({
+	new = function(class, parent)
+		local inst = realInstance.new(class)
+		if fxLive then
+			if inst:IsA("BasePart") and not fxSeen[inst] then
+				fxSeen[inst] = true
+				table.insert(fxTrack, inst)
+			elseif class == "ParticleEmitter" then
+				table.insert(peTrack, inst)
+			end
+		end
+		if parent ~= nil then inst.Parent = parent end
+		return inst
+	end,
+}, { __index = realInstance })
+
+local function fxTr(p)
+	local tr = p:GetAttribute("FxTransparency")
+	if tr ~= nil then return tr end
+	return p.Transparency
+end
+
+local function meshInfoOf(p)
+	if not FX_MESHES then return nil end
+	local sm = p:FindFirstChildOfClass("SpecialMesh")
+	if not sm then return nil end
+	return {
+		isFile = sm.MeshType == Enum.MeshType.FileMesh and sm.MeshId ~= "",
+		meshId = meshArg(sm.MeshId), texId = meshArg(sm.TextureId),
+		scale = sm.Scale, mtype = sm.MeshType,
+	}
+end
+
+local function fxKind(p)
+	if p:IsA("WedgePart") then return "Wedge" end
+	if p:IsA("Part") then
+		if p.Shape == Enum.PartType.Ball then return "Ball" end
+		if p.Shape == Enum.PartType.Cylinder then return "Cylinder" end
+	end
+	local sm = p:FindFirstChildOfClass("SpecialMesh")
+	if sm then
+		if sm.MeshType == Enum.MeshType.Sphere then return "Ball" end
+		if sm.MeshType == Enum.MeshType.Cylinder then return "Cylinder" end
+		if sm.MeshType == Enum.MeshType.Wedge then return "Wedge" end
+	end
+	return "Normal"
+end
+
+local function fxVisible(p)
+	local tr = fxTr(p)
+	if tr < 0.98 then return true end
+	local info = meshInfoOf(p)
+	return info ~= nil and info.isFile and tr < 1
+end
+
+local function fxClamp(v)
+	return Vector3.new(math.clamp(v.X, 0.05, 2048), math.clamp(v.Y, 0.05, 2048), math.clamp(v.Z, 0.05, 2048))
+end
+
+local function fxRelease(p, st, fx, freedNow)
+	fxState[p] = nil
+	if st.counted then fxActive -= 1 end
+	local b = st.block
+	if not b then return end
+	local bs = blockStyle[b]
+	if bs and bs.hasMesh then
+		table.insert(fx.remove, b)
+		fxTotal -= 1
+		blockStyle[b] = nil
+		lastSent[b] = nil
+	else
+		table.insert(fxPool[st.kind], b)
+		fxPoolSet[b] = true
+		table.insert(freedNow, b)
+	end
+end
+
+local function colorFar(a, b)
+	return math.abs(a.R - b.R) + math.abs(a.G - b.G) + math.abs(a.B - b.B) > 0.1
+end
+
+local function fxSyncPart(p, st, want, fx, freedNow)
+	local b = st.block
+	local bs = blockStyle[b]
+	if not bs then bs = {} blockStyle[b] = bs end
+	local info = meshInfoOf(p)
+	local useMesh = info ~= nil and info.isFile
+	if bs.hasMesh and not useMesh then
+		-- the block still wears a mesh we no longer want: replace it with a fresh one next time
+		table.insert(fx.remove, b)
+		fxTotal -= 1
+		blockStyle[b] = nil
+		lastSent[b] = nil
+		if st.counted then fxActive -= 1 end
+		fxState[p] = nil
+		return
+	end
+	local sizeSrc = p.Size
+	if info and not info.isFile then sizeSrc = sizeSrc * info.scale end
+	local size = fxClamp(sizeSrc)
+	if not bs.size or (size - bs.size).Magnitude > 0.05 * math.max(bs.size.Magnitude, 0.5) then
+		bs.size = size
+		table.insert(fx.resize, { Part = b, CFrame = p.CFrame, Size = size })
+		lastSent[b] = p.CFrame -- the resize also positions it, so no separate move
+	end
+	local col = p.Color
+	if not bs.color or colorFar(col, bs.color) then
+		bs.color = col
+		table.insert(fx.color, { Part = b, Color = col, UnionColoring = false })
+	end
+	local tr = math.floor(fxTr(p) * 10 + 0.5) / 10
+	if bs.tr ~= tr or bs.mat ~= p.Material or bs.refl ~= p.Reflectance then
+		bs.tr, bs.mat, bs.refl = tr, p.Material, p.Reflectance
+		table.insert(fx.mat, { Part = b, Material = p.Material, Transparency = tr, Reflectance = p.Reflectance })
+	end
+	if useMesh then
+		if not bs.hasMesh then
+			if not bs.meshPending then
+				bs.meshPending = true
+				table.insert(fx.meshNew, { block = b, style = bs })
+			end
+		else
+			local sc = info.scale
+			if bs.meshId ~= info.meshId or bs.texId ~= info.texId or not bs.meshScale or (bs.meshScale - sc).Magnitude > 0.02 then
+				bs.meshId, bs.texId, bs.meshScale = info.meshId, info.texId, sc
+				table.insert(fx.meshSet, { Part = b, MeshId = info.meshId, TextureId = info.texId, Scale = sc })
+			end
+		end
+	end
+	want(b, p.CFrame)
+end
+
+local function fxCollect(want, fx)
+	local freedNow, needs = {}, {}
+	for i = #fxTrack, 1, -1 do
+		local p = fxTrack[i]
+		local st = fxState[p]
+		if not p.Parent or not p:IsDescendantOf(workspace) then
+			if st then fxRelease(p, st, fx, freedNow) end
+			table.remove(fxTrack, i)
+		elseif not fxVisible(p) then
+			if st then fxRelease(p, st, fx, freedNow) end
+		elseif not st then
+			table.insert(needs, p)
+		end
+	end
+	for _, p in ipairs(needs) do
+		if fxActive >= MAX_FX then break end
+		local kind = fxKind(p)
+		local b = table.remove(fxPool[kind])
+		if b then
+			fxPoolSet[b] = nil
+			fxState[p] = { kind = kind, block = b, counted = true }
+			fxActive += 1
+		end
+	end
+	for _, p in ipairs(fxTrack) do
+		local st = fxState[p]
+		if st and st.block then fxSyncPart(p, st, want, fx, freedNow) end
+	end
+	for _, b in ipairs(freedNow) do
+		if fxPoolSet[b] then
+			lastSent[b] = nil
+			want(b, PARK)
+		end
+	end
+end
+
+-- keeps free blocks ready (creates up to 3 at a time in the background)
+local refillActive, refillPending, refillBackoff = 0, { Normal = 0, Ball = 0, Cylinder = 0, Wedge = 0 }, 0
+local lastCreateAt = 0
+local function refillPool()
+	if os.clock() < refillBackoff then return end
+	while refillActive < LIMITS.CreateParallel do
+		local kind
+		local pendingTotal = refillPending.Normal + refillPending.Ball + refillPending.Cylinder + refillPending.Wedge
+		if fxTotal + pendingTotal < MAX_BLOCKS then
+			for _, k in ipairs({ "Normal", "Ball", "Cylinder", "Wedge" }) do
+				if #fxPool[k] + refillPending[k] < POOL_TARGET[k] then kind = k break end
+			end
+		end
+		if not kind then return end
+		if LIMITS.CreatePerSec > 0 then
+			local nowT = os.clock()
+			if nowT - lastCreateAt < 1 / LIMITS.CreatePerSec then return end
+			lastCreateAt = nowT
+		end
+		refillActive += 1
+		refillPending[kind] += 1
+		task.spawn(function()
+			local b = createPart(kind, PARK)
+			refillPending[kind] -= 1
+			refillActive -= 1
+			if b and running then
+				fxTotal += 1
+				blockStyle[b] = {}
+				lastSent[b] = PARK
+				table.insert(fxPool[kind], b)
+				fxPoolSet[b] = true
+			elseif b then
+				task.spawn(rep, "Remove", { b })
+			else
+				refillBackoff = os.clock() + 5
+			end
+		end)
+	end
+end
+
+local auraReset = function() end
+local function fxReset()
+	local park, rem = {}, {}
+	for _, p in ipairs(fxTrack) do
+		local st = fxState[p]
+		if st and st.block then
+			local b = st.block
+			local bs = blockStyle[b]
+			if bs and bs.hasMesh then
+				table.insert(rem, b)
+				fxTotal -= 1
+				blockStyle[b] = nil
+				lastSent[b] = nil
+			else
+				table.insert(fxPool[st.kind], b)
+				fxPoolSet[b] = true
+				lastSent[b] = PARK
+				table.insert(park, { Part = b, CFrame = PARK })
+			end
+		end
+		fxState[p] = nil
+	end
+	table.clear(fxTrack)
+	table.clear(peTrack)
+	fxActive = 0
+	auraReset()
+	if #park > 0 then task.spawn(rep, "SyncMove", park) end
+	if #rem > 0 then task.spawn(rep, "Remove", rem) end
+end
+
+---------------------------------------------------------------------
+-- Auras: ParticleEmitters on the body become F3X Fire (or block flames if Fire isn't available)
+---------------------------------------------------------------------
+local auraState = {}
+
+local function auraStop(key)
+	local st = auraState[key]
+	auraState[key] = nil
+	if not st then return end
+	if st.flame then
+		for _, p in ipairs(st.flame) do pcall(function() p:Destroy() end) end
+	end
+	local block = blocks[key]
+	local fire = block and block:FindFirstChildOfClass("Fire")
+	if fire then task.spawn(rep, "Remove", { fire }) end
+end
+
+auraReset = function()
+	for key in pairs(auraState) do auraStop(key) end
+end
+
+local function auraStartFire(key, color, size)
+	local block = blocks[key]
+	if not block then return end
+	local st = { mode = "fire", color = color, size = size, t = os.clock() }
+	auraState[key] = st
+	task.spawn(function()
+		local ok = rep("CreateDecorations", { { Part = block, DecorationType = "Fire" } })
+		if ok then
+			rep("SyncDecorate", { {
+				Part = block, DecorationType = "Fire", Color = color,
+				SecondaryColor = color:Lerp(Color3.new(1, 1, 1), 0.45),
+				Size = math.clamp(size * 2, 4, 25), Heat = 14,
+			} })
+		end
+		task.wait(0.8)
+		if auraState[key] ~= st then return end
+		if not (ok and block:FindFirstChildOfClass("Fire")) then
+			Log("Fire decoration unavailable, building flames from blocks")
+			st.mode = "flame"
+		end
+	end)
+end
+
+local function auraStep()
+	local want = {}
+	for i = #peTrack, 1, -1 do
+		local e = peTrack[i]
+		if not e.Parent then
+			table.remove(peTrack, i)
+		elseif e.Enabled then
+			local host = e.Parent
+			if host:IsA("BasePart") and figure and host.Parent == figure and blocks[host.Name] then
+				local mx = 0
+				for _, k in ipairs(e.Size.Keypoints) do mx = math.max(mx, k.Value) end
+				local cur = want[host.Name]
+				if not cur or mx > cur.size then
+					want[host.Name] = { color = e.Color.Keypoints[1].Value, size = mx }
+				end
+			end
+		end
+	end
+	for key, w in pairs(want) do
+		local st = auraState[key]
+		if not st then
+			auraStartFire(key, w.color, w.size)
+		else
+			st.wantColor, st.wantSize = w.color, w.size
+			if st.mode == "fire" and (colorFar(st.color, w.color) or math.abs(st.size - w.size) > 1) and os.clock() - st.t > 0.8 then
+				st.color, st.size, st.t = w.color, w.size, os.clock()
+				local block = blocks[key]
+				if block then
+					task.spawn(rep, "SyncDecorate", { {
+						Part = block, DecorationType = "Fire", Color = w.color,
+						SecondaryColor = w.color:Lerp(Color3.new(1, 1, 1), 0.45),
+						Size = math.clamp(w.size * 2, 4, 25), Heat = 14,
+					} })
+				end
+			end
+		end
+	end
+	for key in pairs(auraState) do
+		if not want[key] then auraStop(key) end
+	end
+end
+
+-- block flames: five glowing balls rising and flickering above the limb (mirrored like any effect part)
+local function flameStep(now)
+	for key, st in pairs(auraState) do
+		if st.mode == "flame" and figure then
+			local host = figure:FindFirstChild(key)
+			if host then
+				if not st.flame then
+					st.flame = {}
+					for _ = 1, 5 do
+						local p = InstanceWrapper.new("Part")
+						p.Shape = Enum.PartType.Ball
+						p.Material = Enum.Material.Neon
+						p.Anchored, p.CanCollide, p.CanQuery, p.CanTouch, p.CastShadow = true, false, false, false, false
+						p.Transparency = 1
+						p:SetAttribute("FxTransparency", 0.3)
+						p.Size = Vector3.one
+						p.Parent = workspace
+						table.insert(st.flame, p)
+					end
+				end
+				local s = scaleValue
+				for i, p in ipairs(st.flame) do
+					local k = i - 1
+					local sway = Vector3.new(math.sin(now * 7 + k * 1.7) * 0.35, 0, math.cos(now * 6 + k * 2.1) * 0.35) * s
+					p.CFrame = CFrame.new(host.Position + Vector3.new(0, (0.2 + k * 0.9) * s, 0) + sway)
+					p.Size = Vector3.one * (math.max(0.3, 1.9 - k * 0.34) * s * (1 + 0.12 * math.sin(now * 12 + k)))
+					p.Color = (st.wantColor or st.color):Lerp(Color3.new(1, 1, 1), k * 0.12)
+					p:SetAttribute("FxTransparency", 0.2 + k * 0.12)
+				end
+			end
+		end
+	end
+end
+
+---------------------------------------------------------------------
+-- AnimLib (same data format and easing the modules expect)
+---------------------------------------------------------------------
+local AnimLib = {}
+do
+	local Track = {}
+	local function indexTrack(track)
+		local byName = {}
+		for _, k in ipairs(track.Keyframes) do
+			for _, p in ipairs(k.Poses) do
+				if p.Weight > 0 then
+					byName[p.Name] = byName[p.Name] or {}
+					table.insert(byName[p.Name], { t = k.Time, p = p })
+				end
+			end
+		end
+		for _, list in pairs(byName) do table.sort(list, function(a, b) return a.t < b.t end) end
+		track.Index = byName
+		table.sort(track.Keyframes, function(a, b) return a.Time < b.Time end)
+		return track
+	end
+	function Track.frombuffer(buf)
+		local needle = 0
+		local function str()
+			local len = buffer.readu16(buf, needle); needle += 2
+			local s = buffer.readstring(buf, needle, len); needle += len
+			return s
+		end
+		local function u32() local v = buffer.readu32(buf, needle); needle += 4; return v end
+		local function f32() local v = buffer.readf32(buf, needle); needle += 4; return v end
+		local track = { Name = str(), Time = 0, Keyframes = {} }
+		for _ = 1, u32() do
+			local t = f32()
+			track.Time = math.max(track.Time, t)
+			local kf = { Time = t, Poses = {} }
+			for _ = 1, u32() do
+				local p = { Name = str(), Weight = f32(), EasingStyle = str(), EasingDirection = str() }
+				p.CFrame = CFrame.new(f32(), f32(), f32(), f32(), f32(), f32(), f32(), f32(), f32(), f32(), f32(), f32())
+				table.insert(kf.Poses, p)
+			end
+			table.insert(track.Keyframes, kf)
+		end
+		return indexTrack(track)
+	end
+	function Track.fromfile(path)
+		local ok, data = pcall(readfile, path)
+		if ok and data then return Track.frombuffer(buffer.fromstring(data)) end
+	end
+	function Track.frominstance(ks)
+		assert(ks and ks:IsA("KeyframeSequence"))
+		local track = { Name = ks.Name, Time = 0, Keyframes = {} }
+		for _, k in ipairs(ks:GetKeyframes()) do
+			track.Time = math.max(track.Time, k.Time)
+			local kf = { Time = k.Time, Poses = {} }
+			for _, p in ipairs(k:GetDescendants()) do
+				if p:IsA("Pose") then
+					table.insert(kf.Poses, {
+						Name = p.Name, Weight = p.Weight, CFrame = p.CFrame,
+						EasingStyle = p.EasingStyle.Name, EasingDirection = p.EasingDirection.Name,
+					})
+				end
+			end
+			table.insert(track.Keyframes, kf)
+		end
+		return indexTrack(track)
+	end
+	AnimLib.Track = Track
+
+	local function sample(list, t)
+		local k1, k2
+		for _, e in ipairs(list) do
+			if e.t <= t then k1 = e else k2 = e break end
+		end
+		if k1 and k2 then
+			local a = (t - k1.t) / (k2.t - k1.t)
+			local es, ed = k1.p.EasingStyle, k1.p.EasingDirection
+			if es == "Constant" then
+				if ed == "In" then a = 1 elseif ed == "Out" then a = 0 else a = (a < 0.5) and 0 or 1 end
+			else
+				if es == "CubicV2" then es = "Cubic" end
+				a = TweenService:GetValue(a, Enum.EasingStyle[es], Enum.EasingDirection[ed])
+			end
+			return k1.p.CFrame:Lerp(k2.p.CFrame, a)
+		elseif k1 then
+			return k1.p.CFrame
+		elseif k2 then
+			return k2.p.CFrame
+		end
+		return CFrame.identity
+	end
+
+	local Animator = {}
+	Animator.__index = Animator
+	function Animator.new()
+		return setmetatable({ rig = nil, track = nil, looped = false, speed = 1, weight = 1,
+			map = {{0, 1}, {0, 1}}, _jointmap = nil, _rig = nil }, Animator)
+	end
+	function Animator:Step(t)
+		local rig, track = self.rig, self.track
+		if not (rig and track) then return end
+		local scale = rig:GetScale()
+		t *= self.speed
+		if self.map then
+			t = self.map[2][1] + (t - self.map[1][1]) * (self.map[2][2] - self.map[2][1]) / (self.map[1][2] - self.map[1][1])
+		end
+		if self._rig ~= rig or not self._jointmap then
+			self._rig = rig
+			self._jointmap = {}
+			for _, v in ipairs(rig:GetDescendants()) do
+				if v:IsA("Motor6D") and v.Part0 and v.Part1 then self._jointmap[v.Part1.Name] = v end
+			end
+		end
+		if self.looped and track.Time > 0 then t = t % track.Time end
+		for name, joint in pairs(self._jointmap) do
+			local list = track.Index[name]
+			local cf = list and sample(list, t) or CFrame.identity
+			cf = cf.Rotation + (cf.Position * scale)
+			if self.weight == 1 then
+				joint.Transform = cf
+			elseif self.weight ~= 0 then
+				joint.Transform = joint.Transform:Lerp(cf, self.weight)
+			end
+		end
+	end
+	AnimLib.Animator = Animator
+end
+
+---------------------------------------------------------------------
+-- Assets: files live in the executor workspace; missing ones are downloaded like the original does
+---------------------------------------------------------------------
+local function AssetGetPathFromFilename(filename)
+	local kind = "Unknown/"
+	if filename:sub(-4) == ".mp3" then kind = "Sounds/"
+	elseif filename:sub(-5) == ".anim" then kind = "Anims/"
+	elseif filename:sub(-4) == ".png" then kind = "Images/"
+	elseif filename:sub(-5) == ".rbxm" then kind = "Models/" end
+	return "UhhhhhhReanim/Content/" .. kind .. filename
+end
+local function AssetGetContentId(filename)
+	local path = AssetGetPathFromFilename(filename)
+	if not isfile(path) then return "" end
+	local ok, id = pcall(getcustomasset, path)
+	return (ok and id) or ""
+end
+
+local httpRequest = (syn and syn.request) or http_request or request
+pcall(function()
+	for _, dir in ipairs({ "UhhhhhhReanim", "UhhhhhhReanim/Content", "UhhhhhhReanim/Content/Anims",
+		"UhhhhhhReanim/Content/Sounds", "UhhhhhhReanim/Content/Images", "UhhhhhhReanim/Content/Models" }) do
+		if isfolder and makefolder and not isfolder(dir) then makefolder(dir) end
+	end
+end)
+
+local dlActive, dlFailed = {}, {}
+local function urlEncode(s)
+	return (s:gsub("[^%w%-%._~/]", function(c) return string.format("%%%02X", string.byte(c)) end))
+end
+local function startDownload(filename)
+	if dlActive[filename] then return end
+	if dlFailed[filename] and os.clock() - dlFailed[filename] < 30 then return end
+	if not httpRequest then
+		dlFailed[filename] = os.clock()
+		Log("no request() function, copy " .. filename .. " into the Content folder yourself")
+		return
+	end
+	dlActive[filename] = true
+	task.spawn(function()
+		local ok, resp = pcall(httpRequest, { Url = ASSET_BASE .. urlEncode(filename), Method = "GET" })
+		if ok and resp and resp.StatusCode == 200 then
+			local wok = pcall(writefile, AssetGetPathFromFilename(filename), resp.Body)
+			if not wok then dlFailed[filename] = os.clock() Log("could not save " .. filename) end
+		else
+			dlFailed[filename] = os.clock()
+			Log("download failed: " .. filename)
+		end
+		dlActive[filename] = nil
+	end)
+end
+
+-- true when every file exists; otherwise starts the downloads and returns the missing names
+local function ensureAssets(list)
+	local missing = {}
+	for _, f in ipairs(list or {}) do
+		if not isfile(AssetGetPathFromFilename(f)) then
+			table.insert(missing, f)
+			startDownload(f)
+		end
+	end
+	return #missing == 0, missing
+end
+local function assetsPresent(list)
+	for _, f in ipairs(list or {}) do
+		if not isfile(AssetGetPathFromFilename(f)) then return false end
+	end
+	return true
+end
+
+---------------------------------------------------------------------
+-- Music channels
+---------------------------------------------------------------------
+local function makeChannel(name)
+	local s = Instance.new("Sound")
+	s.Name = name
+	s.Looped = true
+	s.Parent = SoundService
+	local function set(soundid, soundname, volume, region)
+		if soundid then
+			s.SoundId = soundid
+			s.Volume = volume or 1
+			if region then
+				s.PlaybackRegionsEnabled = true
+				s.LoopRegion = region
+			else
+				s.PlaybackRegionsEnabled = false
+			end
+			s.PlaybackSpeed = 1
+			s.TimePosition = 0
+			s:Play()
+		else
+			s:Stop()
+		end
+	end
+	return s, set
+end
+local MovesetSound, SetOverrideMovesetMusic = makeChannel("F3XMovesetMusic")
+local DanceSound, SetOverrideDanceMusic = makeChannel("F3XDanceMusic")
+
+---------------------------------------------------------------------
+-- ContextActions (keyboard binds + titles for the on-screen move buttons)
+---------------------------------------------------------------------
+local ContextActions = {}
+local inputConns = {}
+local actions, titles = {}, {}
+local refreshMoveButtons = function() end
+local refreshQueued = false
+local function queueRefresh()
+	if refreshQueued then return end
+	refreshQueued = true
+	task.defer(function()
+		refreshQueued = false
+		refreshMoveButtons()
+	end)
+end
+function ContextActions:BindAction(name, func, _touch, ...)
+	actions[name] = { func = func, keys = { ... } }
+	queueRefresh()
+end
+function ContextActions:UnbindAction(name)
+	actions[name] = nil
+	titles[name] = nil
+	queueRefresh()
+end
+function ContextActions:SetTitle(name, title)
+	titles[name] = title
+	queueRefresh()
+end
+function ContextActions:SetImage() end
+function ContextActions:SetPosition() end
+function ContextActions:Clear()
+	table.clear(actions)
+	table.clear(titles)
+	queueRefresh()
+end
+do
+	local function handle(input, gpe, state)
+		if gpe or UserInputService:GetFocusedTextBox() then return end
+		for name, a in pairs(actions) do
+			for _, k in ipairs(a.keys) do
+				if k == input.KeyCode or k == input.UserInputType then
+					task.spawn(a.func, name, state, input)
+				end
+			end
+		end
+	end
+	table.insert(inputConns, UserInputService.InputBegan:Connect(function(i, g) handle(i, g, Enum.UserInputState.Begin) end))
+	table.insert(inputConns, UserInputService.InputEnded:Connect(function(i, g) handle(i, g, Enum.UserInputState.End) end))
+end
+
+---------------------------------------------------------------------
+-- Globals the modules expect
+---------------------------------------------------------------------
+local Widgets = {} -- filled by the GUI section
+local noop = function() end
+
+-- the modules use ReanimCamera like the original's camera object
+local ReanimCamera = setmetatable({}, {
+	__index = function(_, k)
+		if k == "IsFirstPerson" then
+			return function() return (camera.CFrame.Position - camera.Focus.Position).Magnitude < 1.5 end
+		elseif k == "Scriptable" then
+			return camera.CameraType == Enum.CameraType.Scriptable
+		elseif k == "FPSLocked" then
+			return false
+		end
+		local v = camera[k]
+		if type(v) == "function" then return function(_, ...) return v(camera, ...) end end
+		return v
+	end,
+	__newindex = function(_, k, v)
+		if k == "Scriptable" then
+			camera.CameraType = v and Enum.CameraType.Scriptable or Enum.CameraType.Custom
+		elseif k ~= "FPSLocked" then
+			camera[k] = v
+		end
+	end,
+})
+
+-- a real event (the old stub was a function, which crashed Banisher & friends in Init)
+local chatEvent = Instance.new("BindableEvent")
+local chatConn
+pcall(function()
+	chatConn = TextChatService.MessageReceived:Connect(function(message)
+		if message.TextSource and message.TextSource.UserId then
+			local p = Players:GetPlayerByUserId(message.TextSource.UserId)
+			if p then chatEvent:Fire(p, message.Text) end
+		end
+	end)
+end)
+
+local hiddenGui = Instance.new("ScreenGui")
+hiddenGui.Name = "F3XHidden"
+hiddenGui.ResetOnSpawn = false
+pcall(function() hiddenGui.Parent = (gethui and gethui()) or game:GetService("CoreGui") end)
+if not hiddenGui.Parent then hiddenGui.Parent = plr:WaitForChild("PlayerGui") end
+
+local function giveEnv(func)
+	local env = getfenv(func)
+	env.RandomString = function(n)
+		local t = {}
+		for i = 1, n or 16 do t[i] = string.char(math.random(97, 122)) end
+		return table.concat(t)
+	end
+	for _, n in ipairs({ "Text", "Button", "Switch", "Textbox", "Slider", "Dropdown", "Canvas", "ScrollCanvas", "Separator" }) do
+		env["Util_Create" .. n] = function(...) return Widgets[n](...) end
+	end
+	env.ReanimCamera = ReanimCamera
+	env.LimbReanimator = { SetRootPartMode = noop }
+	env.HatReanimator = HatReanimator
+	env.ReanimateShowHitboxes = false
+	env.ReanimateFling = function() return false end -- fling is not supported here
+	env.SetOverrideMovesetMusic = SetOverrideMovesetMusic
+	env.GetOverrideMovesetMusicTime = function() return MovesetSound.TimePosition end
+	env.SetOverrideMovesetMusicTime = function(t) MovesetSound.TimePosition = t end
+	env.SetOverrideMovesetMusicSpeed = function(s) MovesetSound.PlaybackSpeed = s end
+	env.SetOverrideDanceMusic = SetOverrideDanceMusic
+	env.GetOverrideDanceMusicTime = function() return DanceSound.TimePosition end
+	env.SetOverrideDanceMusicTime = function(t) DanceSound.TimePosition = t end
+	env.SetOverrideDanceMusicSpeed = function(s) DanceSound.PlaybackSpeed = s end
+	env.AnimLib = AnimLib
+	env.ContextActions = ContextActions
+	env.AssetGetPathFromFilename = AssetGetPathFromFilename
+	env.AssetGetContentId = AssetGetContentId
+	env.ProtectedChat = noop
+	env.OnPlayerChatted = chatEvent
+	env.HiddenGui = hiddenGui
+	env.FallenPartsDestroyHeight = workspace.FallenPartsDestroyHeight
+end
+
+---------------------------------------------------------------------
+-- Module loading (entries keyed by id, with short ASCII labels)
+---------------------------------------------------------------------
+local Entries = { Movesets = {}, Dances = {}, byId = {}, byName = {} }
+local entryCounter = 0
+local fxTrackingWarned = false
+
+local function makeLabel(m)
+	local name = tostring(m.Name or "?")
+	local label = name
+	if name:find("[\128-\255]") then
+		local en = name:match("%(([%w%s%.%-'!]+)%)")
+		if en then
+			label = en
+		else
+			local a = m.Assets and m.Assets[1]
+			label = a and (a:gsub("%.%w+$", "")) or tostring(m.InternalName or "dance")
+		end
+	end
+	label = (label:gsub("[\128-\255]", ""))
+	label = (label:gsub("^%s+", ""):gsub("%s+$", ""))
+	if label == "" then label = tostring(m.InternalName or "?") end
+	if #label > 20 then label = label:sub(1, 18) .. ".." end
+	return label
+end
+
+local function addEntry(m)
+	local kind = m.ModuleType
+	if kind ~= "MOVESET" and kind ~= "DANCE" then return end
+	if type(m.Init) ~= "function" or type(m.Update) ~= "function" or type(m.Destroy) ~= "function" then return end
+	if m.HitboxDebug ~= nil then m.HitboxDebug = false end
+	entryCounter += 1
+	local e = { id = (kind == "MOVESET" and "m" or "d") .. entryCounter, m = m, kind = kind, label = makeLabel(m) }
+	table.insert(kind == "MOVESET" and Entries.Movesets or Entries.Dances, e)
+	Entries.byId[e.id] = e
+	return e
+end
+
+local function loadFile(path)
+	local ok, src = pcall(readfile, path)
+	if not ok then return Log("missing file: " .. path) end
+	local fn, err = loadstring(src)
+	if not fn then return Log("compile error in " .. path .. ": " .. tostring(err)) end
+	-- each file gets its own environment, so only the modules see the recording Instance.new
+	local env = setmetatable({ Instance = InstanceWrapper }, { __index = getfenv() })
+	if not pcall(setfenv, fn, env) and not fxTrackingWarned then
+		fxTrackingWarned = true
+		Log("setfenv unavailable, effect blocks are off")
+	end
+	local ok2, list = pcall(fn)
+	if not ok2 or type(list) ~= "table" then return Log("bad module file: " .. path) end
+	for i, func in ipairs(list) do
+		local okm, m = pcall(function()
+			giveEnv(func)
+			return func()
+		end)
+		if okm and type(m) == "table" then
+			addEntry(m)
+		else
+			Log("module " .. i .. " of " .. path .. " failed: " .. tostring(m))
+		end
+	end
+end
+for _, f in ipairs(MODULE_FILES) do loadFile(f) end
+
+for _, list in ipairs({ Entries.Movesets, Entries.Dances }) do
+	table.sort(list, function(a, b) return a.label:lower() < b.label:lower() end)
+	local seen = {}
+	for _, e in ipairs(list) do
+		seen[e.label] = (seen[e.label] or 0) + 1
+		if seen[e.label] > 1 then e.label = e.label .. " " .. seen[e.label] end
+		Entries.byName[e.label] = e
+		Entries.byName[tostring(e.m.Name)] = Entries.byName[tostring(e.m.Name)] or e
+	end
+end
+
+local bannerEntry = Entries.byName["Banisher"]
+
+---------------------------------------------------------------------
+-- Host core
+---------------------------------------------------------------------
+local Host = { Entries = Entries }
+local currentMoveset, currentMovesetEntry, currentDance, _dance
+local errored = {}
+local scaleDirty = false
+local showScale = function() end
+local pendingToken
+
+local function safe(label, f, ...)
+	local ok, err = pcall(f, ...)
+	if not ok and not errored[label] then
+		errored[label] = true
+		Log(label .. ": " .. tostring(err))
+	end
+	return ok
+end
+
+local function pauseRig()
+	if paused then return end
+	paused = true
+	if fHum then fHum:Move(Vector3.zero, false) end
+	realHum.WalkSpeed, realHum.JumpPower, realHum.JumpHeight = Host.saved.ws, Host.saved.jp, Host.saved.jh
+	camera.CameraSubject = Host.saved.subject or realHum
+end
+local function resumeRig()
+	if not paused then return end
+	paused = false
+	realHum.WalkSpeed, realHum.JumpPower, realHum.JumpHeight = 0, 0, 0
+	if fHum then camera.CameraSubject = fHum end
+end
+
+local function rebuildFigure()
+	local cf
+	if figure and fRoot and fRoot.Parent then
+		local _, yaw = fRoot.CFrame:ToOrientation()
+		cf = CFrame.new(fRoot.Position) * CFrame.Angles(0, yaw, 0)
+	else
+		cf = realRoot.CFrame * CFrame.new(0, 0, -6)
+	end
+	buildFigure(cf)
+	Host.Figure = figure
+	if not paused then camera.CameraSubject = fHum end
+end
+
+-- stops the dance and moveset, clears every override and effect
+local function teardown()
+	if _dance then safe("destroy " .. tostring(_dance.Name), _dance.Destroy, figure) end
+	if currentMoveset then safe("destroy " .. tostring(currentMoveset.Name), currentMoveset.Destroy, figure) end
+	currentDance, _dance, currentMoveset, currentMovesetEntry = nil, nil, nil, nil
+	SetOverrideMovesetMusic(nil)
+	SetOverrideDanceMusic(nil)
+	ContextActions:Clear()
+	table.clear(HatReanimator.HatCFrameOverride)
+	HatReanimator.HatWeldOverride = {}
+	fxLive = false
+	fxReset()
+	if figure then
+		for _, a in ipairs({ "IsDancing", "DanceInternalName", "MovementInit", "MovesetInternalName" }) do
+			figure:SetAttribute(a, nil)
+		end
+	end
+end
+
+local function findEntry(key, kind)
+	local e = Entries.byId[key] or Entries.byName[key]
+	if e and (not kind or e.kind == kind) then return e end
+end
+
+-- waits for downloads, then runs cb (only if nothing newer was requested)
+local function whenAssetsReady(list, cb)
+	local tok = {}
+	pendingToken = tok
+	task.spawn(function()
+		local t0 = os.clock()
+		while os.clock() - t0 < 120 do
+			task.wait(0.5)
+			if pendingToken ~= tok or not running then return end
+			if assetsPresent(list) then
+				cb()
+				return
+			end
+		end
+		Log("download timed out")
+	end)
+end
+
+function Host.SetLimit(name, value)
+	if LIMITS[name] == nil then
+		Log("unknown limit '" .. tostring(name) .. "' (SendFPS, CreatePerSec, CreateParallel)")
+		return
+	end
+	LIMITS[name] = math.max(name == "CreateParallel" and 1 or 0, tonumber(value) or LIMITS[name])
+	Log(name .. " = " .. LIMITS[name])
+end
+
+function Host.GetLimits()
+	return table.clone(LIMITS)
+end
+
+function Host.List()
+	local out = { Movesets = {}, Dances = {} }
+	for _, e in ipairs(Entries.Movesets) do table.insert(out.Movesets, e.label) end
+	for _, e in ipairs(Entries.Dances) do table.insert(out.Dances, e.label) end
+	return out
+end
+
+function Host.SetScale(s)
+	s = math.clamp(tonumber(s) or 1, SIZE_MIN, SIZE_MAX)
+	scaleValue = s
+	if figure then pcall(function() figure:ScaleTo(s) end) end
+	scaleDirty = true
+	showScale(s)
+end
+function Host.GetScale() return scaleValue end
+
+function Host.UseMoveset(key)
+	local e = findEntry(key, "MOVESET")
+	if not e then return Log("no moveset: " .. tostring(key)) end
+	local m = e.m
+	local ok, missing = ensureAssets(m.Assets)
+	if not ok then
+		Log("downloading " .. #missing .. " file(s) for " .. e.label)
+		return whenAssetsReady(m.Assets, function() Host.UseMoveset(e.id) end)
+	end
+	pendingToken = nil
+	resumeRig()
+	teardown()
+	rebuildFigure() -- a fresh placeholder every time, like the original, so nothing leaks between movesets
+	currentMoveset, currentMovesetEntry = m, e
+	errored = {}
+	figure:SetAttribute("MovementInit", true)
+	figure:SetAttribute("MovesetInternalName", m.InternalName)
+	fxLive = true
+	safe("init " .. e.label, m.Init, figure)
+	queueRefresh()
+end
+
+function Host.PlayDance(key)
+	local e = findEntry(key, "DANCE")
+	if not e then return Log("no dance: " .. tostring(key)) end
+	local d = e.m
+	local ok, missing = ensureAssets(d.Assets)
+	if not ok then
+		Log("downloading " .. #missing .. " file(s) for " .. e.label)
+		return whenAssetsReady(d.Assets, function() Host.PlayDance(e.id) end)
+	end
+	pendingToken = nil
+	resumeRig()
+	if not currentMoveset then
+		local pick = Entries.byName["Nothing"] or Entries.byName["Default"] or Entries.Movesets[1]
+		if not pick then return Log("no movesets loaded, so the dance can't run") end
+		Host.UseMoveset(pick.id)
+		if not currentMoveset then return end
+	end
+	currentDance = d
+	Host.currentDanceEntry = e
+end
+
+function Host.StopDance()
+	currentDance = nil
+	Host.currentDanceEntry = nil
+end
+
+function Host.StopAll()
+	pendingToken = nil
+	teardown()
+	parkAccessoriesQueued = true
+	pauseRig()
+	queueRefresh()
+end
+
+---------------------------------------------------------------------
+-- Hidden movesets
+--   MECH       : Konami code while Banisher is active  -> nanotech suit-up
+--   HULKBUSTER : Konami code again while MECH is active -> orbital cannon drop
+--   SERPENT    : press movesets in the order set by SERPENT_COMBO
+-- Everything here is visual only (no damage), built from local parts that the host mirrors onto F3X blocks.
+---------------------------------------------------------------------
+local function makeHud()
+	local g = Instance.new("ScreenGui")
+	g.Name = "F3XMechHud"
+	g.ResetOnSpawn = false
+	g.DisplayOrder = 997
+	g.IgnoreGuiInset = true
+	pcall(function() g.Parent = (gethui and gethui()) or game:GetService("CoreGui") end)
+	if not g.Parent then g.Parent = plr:WaitForChild("PlayerGui") end
+	return g
+end
+
+-- shared effect helpers (flames, shocks, tracers, rockets) so every hidden moveset looks the same
+local function makeKit()
+	local K = { timed = {}, rockets = {}, rng = Random.new(), rcp = RaycastParams.new() }
+	K.rcp.FilterType = Enum.RaycastFilterType.Exclude
+	local timed, rockets, rng, rcp = K.timed, K.rockets, K.rng, K.rcp
+	local HOT, COOL = Color3.fromRGB(255, 240, 130), Color3.fromRGB(255, 70, 20)
+	local STEEL, RED = Color3.fromRGB(125, 132, 145), Color3.fromRGB(190, 38, 38)
+
+	local function base(p)
+		p.Anchored, p.CanCollide, p.CanTouch, p.CanQuery, p.CastShadow = true, false, false, false, false
+	end
+
+	-- permanent part (armor, shield, beams)
+	function K.part(spec)
+		local p = InstanceWrapper.new(spec.wedge and "WedgePart" or "Part")
+		base(p)
+		if spec.ball and not spec.wedge then p.Shape = Enum.PartType.Ball end
+		p.Material = spec.neon and Enum.Material.Neon or Enum.Material.Metal
+		p.Color = spec.color
+		p.Size = spec.size
+		p.Transparency = spec.tr or 0
+		p.Parent = workspace
+		return p
+	end
+
+	-- short-lived effect part: invisible locally, drawn by the mirrored block through FxTransparency
+	function K.timedPart(shape, size, color, life, vel, fn)
+		if #timed > 70 then return end
+		local p = InstanceWrapper.new("Part")
+		base(p)
+		p.Material = Enum.Material.Neon
+		if shape then p.Shape = shape end
+		p.Color = color
+		p.Size = size
+		p.Transparency = 1
+		p:SetAttribute("FxTransparency", 0)
+		p.Parent = workspace
+		table.insert(timed, { p = p, born = os.clock(), life = life, vel = vel, fn = fn })
+		return p
+	end
+
+	function K.flame(pos, dir, size, life, hot, cool)
+		hot, cool = hot or HOT, cool or COOL
+		local p = K.timedPart(Enum.PartType.Ball, Vector3.one * size, hot, life,
+			dir * rng:NextNumber(4, 12) + rng:NextUnitVector() * 2, function(a, part)
+				part.Size = Vector3.one * math.max(0.1, size * (1 - a * 0.75))
+				part.Color = hot:Lerp(cool, math.min(1, a * 1.6))
+				part:SetAttribute("FxTransparency", math.min(0.95, a * a))
+			end)
+		if p then p.CFrame = CFrame.new(pos) end
+	end
+
+	function K.shock(pos, maxSize, life, color)
+		local p = K.timedPart(Enum.PartType.Ball, Vector3.one, color or Color3.fromRGB(255, 190, 90), life, nil, function(a, part)
+			part.Size = Vector3.one * (1 + maxSize * a)
+			part:SetAttribute("FxTransparency", 0.2 + 0.78 * a)
+		end)
+		if p then
+			p.CFrame = CFrame.new(pos)
+			p:SetAttribute("FxTransparency", 0.2)
+		end
+	end
+
+	function K.explode(pos, s)
+		K.shock(pos, 14 * s, 0.4)
+		K.shock(pos, 6 * s, 0.14, Color3.new(1, 1, 1))
+		for _ = 1, 7 do
+			K.flame(pos, rng:NextUnitVector(), rng:NextNumber(1.2, 2.4) * s, rng:NextNumber(0.3, 0.6))
+		end
+	end
+
+	function K.tracer(a, b, w, color, life)
+		local len = (b - a).Magnitude
+		if len < 0.5 then return end
+		local p = K.timedPart(nil, Vector3.new(w, w, len), color or Color3.fromRGB(255, 220, 120), life or 0.14, nil, function(t, part)
+			part:SetAttribute("FxTransparency", 0.1 + 0.85 * t)
+		end)
+		if p then p.CFrame = CFrame.lookAt((a + b) / 2, b) end
+	end
+
+	function K.aim(fig)
+		local vp = camera.ViewportSize
+		local ray = camera:ViewportPointToRay(vp.X / 2, vp.Y / 2)
+		rcp.FilterDescendantsInstances = { fig, char }
+		local r = workspace:Raycast(ray.Origin, ray.Direction * 600, rcp)
+		return r and r.Position or (ray.Origin + ray.Direction * 600)
+	end
+
+	function K.cast(fig, from, dir, dist)
+		rcp.FilterDescendantsInstances = { fig, char }
+		return workspace:Raycast(from, dir * dist, rcp)
+	end
+
+	function K.launch(fig, pos, vel, target, tpart, s, max)
+		if #rockets >= (max or 16) then return end
+		local body = InstanceWrapper.new("Part")
+		base(body)
+		body.Shape = Enum.PartType.Cylinder
+		body.Material = Enum.Material.Metal
+		body.Color = STEEL
+		body.Size = Vector3.new(2.4 * s, 0.7 * s, 0.7 * s)
+		body.Parent = workspace
+		local nose = InstanceWrapper.new("Part")
+		base(nose)
+		nose.Shape = Enum.PartType.Ball
+		nose.Material = Enum.Material.Metal
+		nose.Color = RED
+		nose.Size = Vector3.one * 0.72 * s
+		nose.Parent = workspace
+		table.insert(rockets, {
+			body = body, nose = nose, pos = pos, vel = vel, born = os.clock(),
+			target = target + rng:NextUnitVector() * 3 * s, tpart = tpart,
+		})
+	end
+
+	function K.stepRockets(dt, now, fig, s)
+		for i = #rockets, 1, -1 do
+			local r = rockets[i]
+			local age = now - r.born
+			if r.tpart and r.tpart.Parent then r.target = r.tpart.Position end
+			if age >= 0.3 then
+				r.vel = r.vel:Lerp((r.target - r.pos).Unit * 120 * s, math.min(1, dt * 4))
+			end
+			local newPos = r.pos + r.vel * dt
+			rcp.FilterDescendantsInstances = { fig, char }
+			local hit = workspace:Raycast(r.pos, newPos - r.pos, rcp)
+			local done = hit ~= nil or age > 3 or (age > 0.4 and (r.target - newPos).Magnitude < 3 * s)
+			if done then
+				K.explode(hit and hit.Position or newPos, s)
+				r.body:Destroy()
+				r.nose:Destroy()
+				table.remove(rockets, i)
+			else
+				r.pos = newPos
+				local look = r.vel.Unit
+				r.body.CFrame = CFrame.lookAlong(newPos, look) * CFrame.Angles(0, math.rad(90), 0)
+				r.nose.CFrame = CFrame.new(newPos + look * 1.25 * s)
+				if math.floor(now * 30) % 2 == 0 then
+					K.flame(newPos - look * 1.4 * s, -look, 1.0 * s, 0.35)
+				end
+			end
+		end
+	end
+
+	function K.step(dt, now)
+		for i = #timed, 1, -1 do
+			local e = timed[i]
+			local a = (now - e.born) / e.life
+			if a >= 1 or not e.p.Parent then
+				pcall(function() e.p:Destroy() end)
+				table.remove(timed, i)
+			else
+				if e.vel then e.p.CFrame += e.vel * dt end
+				e.fn(a, e.p)
+			end
+		end
+	end
+
+	function K.clear()
+		for _, r in ipairs(rockets) do
+			pcall(function() r.body:Destroy() end)
+			pcall(function() r.nose:Destroy() end)
+		end
+		for _, e in ipairs(timed) do pcall(function() e.p:Destroy() end) end
+		table.clear(rockets)
+		table.clear(timed)
+	end
+
+	return K
+end
+
+-- armor pieces, in limb space (limbs are 1x2x1 arms/legs, 2x2x1 torso, 2x1x1 head)
+-- d = when the piece arrives, as a fraction of the assembly (Hulkbuster order: legs, arms, torso, head)
+local function suitSpecs(hulk)
+	local V3 = Vector3.new
+	local RED = hulk and Color3.fromRGB(140, 20, 26) or Color3.fromRGB(168, 26, 30)
+	local GOLD = Color3.fromRGB(228, 174, 54)
+	local DARK = Color3.fromRGB(32, 34, 40)
+	local STEEL = Color3.fromRGB(118, 124, 136)
+	local CYAN = hulk and Color3.fromRGB(255, 190, 90) or Color3.fromRGB(90, 230, 255)
+	local B = hulk and 1.3 or 1
+	local F = hulk and 1.5 or 1 -- bigger fists
+	local L = {}
+	local function add(limb, d, size, pos, color, ex)
+		local sp = { limb = limb, d = d, size = size, off = CFrame.new(pos), color = color }
+		if ex then
+			for k, v in pairs(ex) do sp[k] = v end
+		end
+		table.insert(L, sp)
+	end
+
+	for i, side in ipairs({ "Left", "Right" }) do -- legs
+		local l, o = side .. " Leg", (i - 1) * 0.04
+		add(l, 0.06 + o, V3(1.5 * B, 0.6, 1.8 * B), V3(0, -0.85, -0.15), DARK, { foot = true })
+		add(l, 0.14 + o, V3(1.3 * B, 0.95, 1.35 * B), V3(0, -0.35, 0), RED)
+		add(l, 0.20 + o, V3(1.4 * B, 0.35, 1.5 * B), V3(0, 0.15, -0.05), GOLD)
+		add(l, 0.26 + o, V3(1.35 * B, 0.9, 1.4 * B), V3(0, 0.62, 0), RED)
+	end
+
+	for i, side in ipairs({ "Left", "Right" }) do -- arms
+		local a, o = side .. " Arm", (i - 1) * 0.04
+		local sg = (i == 1) and -1 or 1
+		add(a, 0.36 + o, V3(1.3 * B, 1.0, 1.3 * B), V3(0, 0.15, 0), RED)
+		add(a, 0.42 + o, V3(1.35 * B, 0.35, 1.35 * B), V3(0, -0.4, 0), GOLD)
+		add(a, 0.48 + o, V3(1.5 * B, 1.1, 1.5 * B), V3(0, -0.95, 0), RED)
+		add(a, 0.54 + o, V3(1.25 * F, 0.85 * F, 1.25 * F), V3(0, -1.75 * (hulk and 1.1 or 1), 0), DARK)
+		add(a, 0.58 + o, V3(0.55, 0.55, 0.55), V3(0, -2.15 * (hulk and 1.2 or 1), 0), CYAN, { neon = true, ball = true, palm = true })
+		add(a, 0.60 + o, V3(1.8 * B, 1.0, 1.8 * B), V3(0, 0.95, 0), RED, { pod = true })
+		add(a, 0.63 + o, V3(1.5 * B, 0.15, 1.5 * B), V3(0, 1.5, 0), STEEL, { flap = sg })
+		add(a, 0.64 + o, V3(0.16, 0.45, 0.6), V3(0, -1.0, -0.55), CYAN, { blade = sg, neon = true })
+		if hulk then add(a, 0.62 + o, V3(0.8, 1.8, 0.8), V3(0, 1.9, 0), GOLD) end -- shoulder pylons
+	end
+
+	add("Torso", 0.66, V3(2.0, 0.7, 1.2), V3(0, -0.55, -0.05), GOLD)
+	add("Torso", 0.68, V3(2.2, 0.3, 1.25), V3(0, -0.95, 0), DARK)
+	add("Torso", 0.72, V3(2.0, 1.8, 0.9), V3(0, 0.2, 0.95), DARK)
+	add("Torso", 0.74, V3(0.55, 1.1, 0.55), V3(-0.55, -0.5, 1.3), STEEL, { booster = true })
+	add("Torso", 0.76, V3(0.55, 1.1, 0.55), V3(0.55, -0.5, 1.3), STEEL, { booster = true })
+	add("Torso", 0.80, V3(2.4, 1.5, 1.3), V3(0, 0.45, -0.12), RED)
+	add("Torso", 0.82, V3(2.5, 0.35, 1.4), V3(0, 1.0, -0.1), GOLD)
+	add("Torso", 0.84, V3(1.25, 1.25, 0.2), V3(0, 0.45, -0.78), GOLD)
+	add("Torso", 0.86, V3(0.8, 0.8, 0.8), V3(0, 0.45, -0.88), CYAN, { neon = true, ball = true, reactor = true })
+	add("Torso", 0.78, V3(0.5, 0.5, 2.4), V3(0, 0, 0), DARK, { side = -1 }) -- side laser cannons
+	add("Torso", 0.79, V3(0.5, 0.5, 2.4), V3(0, 0, 0), DARK, { side = 1 })
+	if hulk then
+		add("Torso", 0.70, V3(1.6, 0.2, 0.3), V3(0, -0.1, -0.72), DARK)
+		add("Torso", 0.71, V3(1.6, 0.2, 0.3), V3(0, 0.15, -0.72), DARK)
+	end
+
+	add("Head", 0.92, V3(1.55, 1.5, 1.5), V3(0, 0.15, 0), RED)
+	add("Head", 0.95, V3(0.4, 0.12, 0.12), V3(-0.32, 0.25, -0.93), CYAN, { neon = true, eye = true })
+	add("Head", 0.95, V3(0.4, 0.12, 0.12), V3(0.32, 0.25, -0.93), CYAN, { neon = true, eye = true })
+	add("Head", 1.0, V3(1.05, 1.0, 0.25), V3(0, 0.05, -0.8), GOLD, { face = true })
+	return L
+end
+
+local function buildSuit(hulk)
+	local K = makeKit()
+	local rng, V3 = K.rng, Vector3.new
+	local m = {
+		ModuleType = "MOVESET",
+		Name = hulk and "HULKBUSTER" or "MECH",
+		InternalName = hulk and "HULKBUSTER" or "MECH",
+		Assets = {},
+		Description = (hulk and "Hulkbuster, dropped in from an orbital cannon.\n" or "Nanotech suit.\n")
+			.. "M1 hold - repulsors (twin lasers when the side cannons are out)\nZ hold - lock on, release - micro-missiles\n"
+			.. "C hold - chest unibeam\nF - side laser cannons\nB - energy shield + drones\nG - wrist blades\nE - overdrive\n"
+			.. "X - stomp\nV - jet mode\nBackspace - exit"
+			.. (hulk and "" or "\nKonami code again - Hulkbuster"),
+	}
+	local SC = hulk and 5.5 or 3.2          -- rig scale
+	local T = hulk and 6.6 or 2.4           -- assembly time in seconds
+	local SKY = 320                         -- how high the Hulkbuster pieces start
+	local TOTAL = hulk and (T + 1.6) or (T + 0.4)
+	local returnKey = hulk and "mech" or "Banisher"
+	local ACC = hulk and Color3.fromRGB(255, 190, 90) or Color3.fromRGB(90, 230, 255)
+	local LASER = Color3.fromRGB(255, 70, 50)
+	local specs = suitSpecs(hulk)
+	local limbBase = {
+		Torso = V3(0, 0, 0), Head = V3(0, 1.5, 0), ["Left Arm"] = V3(-1.5, 0, 0), ["Right Arm"] = V3(1.5, 0, 0),
+		["Left Leg"] = V3(-0.5, -2, 0), ["Right Leg"] = V3(0.5, -2, 0),
+	}
+
+	local parts, pods, palms, sideParts, queue, lockList, markers, drones = {}, {}, {}, {}, {}, {}, {}, {}
+	local dome, beam, beamGlow, hudGui, cross, orbitLabel, flash
+	local t0, asmT, assembled, phase = 0, 0, 0, 0
+	local jet, firing, locking, beamHeld, slam = false, false, false, false, nil
+	local fireT, armSide, prevScale, scanT = 0, 1, 1, 0
+	local sideOn, sideAmt, bladeOn, bladeAmt, shieldOn, shieldAmt = false, 0, false, 0, false, 0
+	local flapAmt, flapUntil, faceOpen = 0, 0, 1
+	local beamT, beamCd, overUntil, overCd = 0, 0, 0, 0
+	local orbital, shake, flashT, savedFov, hoverBase = false, 0, 0, 70, V3(0, 0, 0)
+	local beamFx = 0
+	local shocked = false
+
+	local function setJoint(j, X)
+		if j then j.Transform = j.C0:Inverse() * X * j.C1 end
+	end
+
+	local function finalCF(a, limb, s)
+		local sp = a.spec
+		if sp.side then
+			local len = sp.size.Z * s
+			return limb.CFrame * CFrame.new(V3(1.4 * sp.side, 0.75, 0.85) * s)
+				* CFrame.Angles(-(1 - sideAmt) * math.rad(100), 0, 0) * CFrame.new(0, 0, -len / 2)
+		elseif sp.flap then
+			return limb.CFrame * CFrame.new(sp.off.Position * s + V3(0, flapAmt * 0.3 * s, 0))
+				* CFrame.Angles(0, 0, sp.flap * flapAmt * math.rad(60))
+		elseif sp.blade then
+			local len = 3.6 * bladeAmt * s
+			a.part.Size = V3(0.16 * s, 0.45 * s, math.max(len, 0.05))
+			return limb.CFrame * CFrame.new(0, -1.0 * s, -(0.7 * s + len / 2))
+		elseif sp.face then
+			return limb.CFrame * CFrame.new(sp.off.Position * s + V3(0, faceOpen * 0.9 * s, 0))
+		end
+		return limb.CFrame * CFrame.new(sp.off.Position * s)
+	end
+
+	local function endOrbital()
+		if not orbital then return end
+		orbital = false
+		pcall(function() RunService:UnbindFromRenderStep("F3XHostOrbital") end)
+		camera.CameraType = Enum.CameraType.Custom
+		camera.FieldOfView = savedFov
+		local f = Host.Figure
+		local h = f and f:FindFirstChildOfClass("Humanoid")
+		if h then camera.CameraSubject = h end
+		flashT = 1
+		if orbitLabel then orbitLabel.Visible = false end
+	end
+
+	local function newMarker()
+		local f = Instance.new("Frame")
+		f.AnchorPoint = Vector2.new(0.5, 0.5)
+		f.Size = UDim2.fromOffset(54, 54)
+		f.BackgroundTransparency = 1
+		f.Visible = false
+		f.Parent = hudGui
+		local st = Instance.new("UIStroke")
+		st.Color = Color3.fromRGB(255, 60, 60)
+		st.Thickness = 2
+		st.Parent = f
+		local c = Instance.new("UICorner")
+		c.CornerRadius = UDim.new(0.2, 0)
+		c.Parent = f
+		return f
+	end
+
+	local function releaseVolley(fig)
+		local list = {}
+		for _, p in ipairs(lockList) do table.insert(list, { pos = p.Position, part = p }) end
+		local locked = #list > 0
+		if not locked then table.insert(list, { pos = K.aim(fig), part = nil }) end
+		local n = 0
+		for _, tgt in ipairs(list) do
+			for _ = 1, locked and 2 or 4 do
+				n += 1
+				local pod = pods[(n - 1) % #pods + 1]
+				table.insert(queue, { t = os.clock() + 0.5 + (n - 1) * 0.08, pod = pod.part, pos = tgt.pos, tpart = tgt.part })
+			end
+		end
+		flapUntil = os.clock() + 0.5 + n * 0.08 + 0.6
+		table.clear(lockList)
+	end
+
+	m.Init = function(fig)
+		prevScale = scaleValue
+		Host.SetScale(SC)
+		t0 = os.clock()
+		asmT, assembled, phase = 0, 0, 0
+		jet, firing, locking, beamHeld, slam = false, false, false, false, nil
+		sideOn, sideAmt, bladeOn, bladeAmt, shieldOn, shieldAmt = false, 0, false, 0, false, 0
+		faceOpen, flapAmt, beamT, beamCd, overUntil, overCd = 1, 0, 0, 0, 0, 0
+		shocked = false
+		local root = fig:FindFirstChild("HumanoidRootPart")
+
+		for _, sp in ipairs(specs) do
+			local p = K.part(sp)
+			p.Transparency = 1
+			local dist = ((limbBase[sp.limb] or V3()) + sp.off.Position - V3(0, 0.45, -0.8)).Magnitude
+			local a = { part = p, spec = sp, vis = false, dn = math.clamp(dist / 5, 0, 1) }
+			table.insert(parts, a)
+			if sp.pod then table.insert(pods, a) end
+			if sp.palm then palms[sp.limb] = a end
+			if sp.side then table.insert(sideParts, a) end
+		end
+
+		dome = K.part({ ball = true, neon = true, color = ACC, size = V3(1, 1, 1), tr = 1 })
+		for i = 1, 3 do
+			drones[i] = K.part({ ball = true, neon = true, color = ACC, size = V3(1, 1, 1) * 0.9 * SC, tr = 1 })
+		end
+
+		hudGui = makeHud()
+		cross = Instance.new("Frame")
+		cross.AnchorPoint = Vector2.new(0.5, 0.5)
+		cross.Position = UDim2.fromScale(0.5, 0.5)
+		cross.Size = UDim2.fromOffset(34, 34)
+		cross.BackgroundTransparency = 1
+		cross.Visible = false
+		cross.Parent = hudGui
+		local cs = Instance.new("UIStroke")
+		cs.Color = ACC
+		cs.Thickness = 2
+		cs.Parent = cross
+		local cc = Instance.new("UICorner")
+		cc.CornerRadius = UDim.new(1, 0)
+		cc.Parent = cross
+		orbitLabel = Instance.new("TextLabel")
+		orbitLabel.AnchorPoint = Vector2.new(0.5, 0)
+		orbitLabel.Position = UDim2.new(0.5, 0, 0, 40)
+		orbitLabel.Size = UDim2.fromOffset(520, 30)
+		orbitLabel.BackgroundTransparency = 1
+		orbitLabel.Font = Enum.Font.GothamBold
+		orbitLabel.TextSize = 20
+		orbitLabel.TextColor3 = ACC
+		orbitLabel.Text = "ORBITAL CANNON ONLINE  -  HULKBUSTER DROP"
+		orbitLabel.Visible = hulk
+		orbitLabel.Parent = hudGui
+		flash = Instance.new("Frame")
+		flash.Size = UDim2.fromScale(1, 1)
+		flash.BackgroundColor3 = Color3.new(1, 1, 1)
+		flash.BackgroundTransparency = 1
+		flash.BorderSizePixel = 0
+		flash.ZIndex = 10
+		flash.Parent = hudGui
+
+		if hulk and root then
+			savedFov = camera.FieldOfView
+			camera.CameraType = Enum.CameraType.Scriptable
+			camera.FieldOfView = 32
+			orbital = true
+			hoverBase = root.Position + V3(0, 9, 0)
+			RunService:BindToRenderStep("F3XHostOrbital", Enum.RenderPriority.Camera.Value + 1, function()
+				local f = Host.Figure
+				local r = f and f:FindFirstChild("HumanoidRootPart")
+				if not r or not orbital then return end
+				local sh = V3(rng:NextNumber(-1, 1), rng:NextNumber(-1, 1), 0) * shake * 3
+				local top = r.Position + V3(math.sin(os.clock() * 0.3) * 14, 300, 0) + sh
+				camera.CFrame = CFrame.lookAt(top, r.Position, V3(0, 0, -1))
+			end)
+		end
+
+		local function bind(name, title, fn, ...)
+			ContextActions:BindAction(name, fn, true, ...)
+			ContextActions:SetTitle(name, title)
+		end
+		local function press(f)
+			return function(_, state)
+				if state == Enum.UserInputState.Begin and assembled >= 1 then f() end
+			end
+		end
+		bind("Uhhhhhh_MECHFire", "M1", function(_, state) firing = state == Enum.UserInputState.Begin end, Enum.UserInputType.MouseButton1)
+		bind("Uhhhhhh_MECHLock", "Z", function(_, state)
+			if assembled < 1 then return end
+			if state == Enum.UserInputState.Begin then
+				locking = true
+			elseif locking then
+				locking = false
+				local f = Host.Figure
+				if f then releaseVolley(f) end
+			end
+		end, Enum.KeyCode.Z)
+		bind("Uhhhhhh_MECHBeam", "C", function(_, state) beamHeld = state == Enum.UserInputState.Begin end, Enum.KeyCode.C)
+		bind("Uhhhhhh_MECHSide", "F", press(function() sideOn = not sideOn end), Enum.KeyCode.F)
+		bind("Uhhhhhh_MECHShield", "B", press(function() shieldOn = not shieldOn end), Enum.KeyCode.B)
+		bind("Uhhhhhh_MECHBlade", "G", press(function() bladeOn = not bladeOn end), Enum.KeyCode.G)
+		bind("Uhhhhhh_MECHOver", "E", press(function()
+			local now = os.clock()
+			if now < overCd then return end
+			overUntil, overCd = now + 8, now + 22
+			local f = Host.Figure
+			local r = f and f:FindFirstChild("HumanoidRootPart")
+			if r then K.shock(r.Position, 24 * f:GetScale(), 0.5, ACC) end
+			Log("overdrive!")
+		end), Enum.KeyCode.E)
+		bind("Uhhhhhh_MECHStomp", "X", press(function()
+			if jet then return end
+			local f = Host.Figure
+			local r = f and f:FindFirstChild("HumanoidRootPart")
+			local h = f and f:FindFirstChildOfClass("Humanoid")
+			if r and h and h.FloorMaterial ~= Enum.Material.Air then
+				r.AssemblyLinearVelocity += V3(0, 60 * f:GetScale(), 0)
+				slam = { born = os.clock() }
+			end
+		end), Enum.KeyCode.X)
+		bind("Uhhhhhh_MECHJet", "V", press(function()
+			jet = not jet
+			if not jet then
+				local f = Host.Figure
+				local r = f and f:FindFirstChild("HumanoidRootPart")
+				if r then
+					local _, yaw = r.CFrame:ToOrientation()
+					r.CFrame = CFrame.new(r.Position) * CFrame.Angles(0, yaw, 0)
+				end
+			end
+		end), Enum.KeyCode.V)
+		bind("Uhhhhhh_MECHExit", "Exit", function(_, state)
+			if state == Enum.UserInputState.Begin then task.spawn(Host.UseMoveset, returnKey) end
+		end, Enum.KeyCode.Backspace)
+		Log((hulk and "HULKBUSTER" or "MECH") .. " online" .. (hulk and ": stand by for drop" or ""))
+	end
+
+	m.Update = function(dt, fig)
+		local root = fig:FindFirstChild("HumanoidRootPart")
+		local torso = fig:FindFirstChild("Torso")
+		local hum = fig:FindFirstChildOfClass("Humanoid")
+		if not (root and torso and hum) then return end
+		local s = fig:GetScale()
+		local now = os.clock()
+		local t = now - t0
+		local over = now < overUntil
+
+		-- assembly clock
+		if assembled < 1 then
+			asmT += dt
+			if asmT >= TOTAL then
+				assembled = 1
+				cross.Visible = true
+				endOrbital()
+				K.shock(root.Position, 26 * s, 0.6, ACC)
+				for _ = 1, 10 do K.flame(root.Position, rng:NextUnitVector(), 2 * s, 0.5, ACC, Color3.new(1, 1, 1)) end
+				if hulk then slam = { born = now - 1 } end
+			end
+		end
+		shake = math.max(0, shake - dt * 2)
+		if assembled >= 1 then faceOpen = math.max(0, faceOpen - dt * 3) end
+
+		-- movement
+		local onGround = hum.FloorMaterial ~= Enum.Material.Air
+		local camLook = camera.CFrame.LookVector
+		local hover = hulk and assembled < 1
+		if hover then
+			hum.PlatformStand = true
+			root.AssemblyLinearVelocity = V3()
+			root.AssemblyAngularVelocity = V3()
+			local _, yaw = root.CFrame:ToOrientation()
+			root.CFrame = CFrame.new(hoverBase + V3(0, math.sin(t * 1.5) * 0.8, 0)) * CFrame.Angles(0, yaw, 0)
+		elseif jet then
+			hum.PlatformStand = true
+			local move = hum.MoveDirection
+			local dir = (camLook + move * 0.6).Unit
+			root.AssemblyLinearVelocity = dir * (move.Magnitude > 0.1 and 110 or 0) * s
+			root.AssemblyAngularVelocity = V3()
+			root.CFrame = CFrame.lookAlong(root.Position, dir)
+		else
+			hum.PlatformStand = false
+			hum.WalkSpeed = (firing and 10 or 18) * s * (over and 1.35 or 1)
+			hum.JumpPower = 50 * s
+			hum.AutoRotate = not firing
+			if firing then
+				root.CFrame = CFrame.lookAlong(root.Position, V3(camLook.X, 0, camLook.Z))
+			end
+		end
+
+		-- pose
+		local vel = root.AssemblyLinearVelocity
+		local planar = V3(vel.X, 0, vel.Z).Magnitude / s
+		phase += dt * (3 + planar * 0.3)
+		local swing = math.sin(phase) * 0.75 * math.min(planar / 8, 1)
+		local bob = math.sin(t * 2) * 0.03 + math.abs(math.sin(phase)) * 0.05 * math.min(planar / 8, 1)
+		local pitch = jet and math.rad(-90) or (-0.12 * math.min(planar / 16, 1.5))
+		local armR = { Left = CFrame.Angles(-swing * 0.6, 0, -0.08), Right = CFrame.Angles(swing * 0.6, 0, 0.08) }
+		local legR = { Left = CFrame.Angles(swing, 0, 0), Right = CFrame.Angles(-swing, 0, 0) }
+		if hover then
+			armR = { Left = CFrame.Angles(0, 0, -0.5), Right = CFrame.Angles(0, 0, 0.5) }
+			legR = { Left = CFrame.Angles(0, 0, -0.1), Right = CFrame.Angles(0, 0, 0.1) }
+		elseif not onGround and not jet then
+			legR = { Left = CFrame.Angles(0.35, 0, 0.1), Right = CFrame.Angles(-0.2, 0, -0.1) }
+		end
+		if jet then
+			armR = { Left = CFrame.Angles(0, 0, -0.3), Right = CFrame.Angles(0, 0, 0.3) }
+			legR = { Left = CFrame.Angles(0, 0, -0.05), Right = CFrame.Angles(0, 0, 0.05) }
+		elseif (firing or beamHeld or locking) and assembled >= 1 then
+			local cp = math.asin(math.clamp(camLook.Y, -1, 1))
+			armR = { Left = CFrame.Angles(math.rad(90) + cp, 0, 0), Right = CFrame.Angles(math.rad(90) + cp, 0, 0) }
+		end
+		local headCF = CFrame.new(0, 1.5 * s, 0)
+		if jet then
+			headCF = CFrame.new(0, 1 * s, 0) * CFrame.Angles(math.rad(80), 0, 0) * CFrame.new(0, 0.5 * s, 0)
+		end
+		local function arm(side, R) return CFrame.new(1.5 * side * s, 1 * s, 0) * R * CFrame.new(0, -1 * s, 0) end
+		local function leg(side, R) return CFrame.new(0.5 * side * s, -1 * s, 0) * R * CFrame.new(0, -1 * s, 0) end
+		setJoint(root:FindFirstChild("RootJoint"), CFrame.new(0, bob * s, 0) * CFrame.Angles(pitch, 0, 0))
+		setJoint(torso:FindFirstChild("Neck"), headCF)
+		setJoint(torso:FindFirstChild("Left Shoulder"), arm(-1, armR.Left))
+		setJoint(torso:FindFirstChild("Right Shoulder"), arm(1, armR.Right))
+		setJoint(torso:FindFirstChild("Left Hip"), leg(-1, legR.Left))
+		setJoint(torso:FindFirstChild("Right Hip"), leg(1, legR.Right))
+
+		-- smooth toggles
+		local function ease(v, target, rate) return v + (target - v) * math.min(1, dt * rate) end
+		sideAmt = ease(sideAmt, sideOn and 1 or 0, 6)
+		bladeAmt = ease(bladeAmt, bladeOn and 1 or 0, 8)
+		shieldAmt = ease(shieldAmt, shieldOn and 1 or 0, 5)
+		flapAmt = ease(flapAmt, (locking or #queue > 0 or now < flapUntil) and 1 or 0, 8)
+		local charge = beamHeld and math.min(1, beamT / 0.8) or 0
+
+		-- armor follows the limbs (and assembles)
+		local chestPos = (torso.CFrame * CFrame.new(0, 0.45 * s, -0.85 * s)).Position
+		for _, a in ipairs(parts) do
+			local limb = fig:FindFirstChild(a.spec.limb)
+			if limb then
+				local sp, part = a.spec, a.part
+				local final = finalCF(a, limb, s)
+				local full = sp.size * s * ((sp.reactor and (1 + 0.6 * charge)) or 1)
+				if assembled >= 1 then
+					local want = (sp.blade and bladeAmt < 0.04) and 1 or 0
+					if part.Transparency ~= want then part.Transparency = want end
+					if not sp.blade then part.Size = full end
+					part.CFrame = final
+				elseif sp.blade then
+					part.Transparency = 1
+				elseif hulk then
+					local land = 0.9 + sp.d * T
+					local k = math.clamp((asmT - (land - 0.7)) / 0.7, 0, 1)
+					if not a.warned and asmT > land - 1.0 then
+						a.warned = true
+						local bp = K.timedPart(nil, V3(0.35 * s, SKY + 20, 0.35 * s), ACC, 0.6, nil, function(tt, pp)
+							pp:SetAttribute("FxTransparency", 0.15 + 0.85 * tt)
+						end)
+						if bp then bp.CFrame = CFrame.new(final.Position + V3(0, (SKY + 20) / 2, 0)) end
+					end
+					if k > 0 then
+						if not a.vis then a.vis = true part.Transparency = 0 end
+						if not sp.blade then part.Size = full end
+						part.CFrame = final + V3(0, SKY * (1 - k * k), 0)
+						if k >= 1 and not a.landed then
+							a.landed = true
+							K.shock(final.Position, 7 * s, 0.35, ACC)
+							for _ = 1, 3 do K.flame(final.Position, V3(0, 1, 0), 1.4 * s, 0.4) end
+							shake = math.min(1.5, shake + 0.45)
+						end
+					end
+				else
+					local k = math.clamp((asmT - a.dn * T * 0.6) / (T * 0.4), 0, 1)
+					if k > 0 then
+						if not a.vis then a.vis = true part.Transparency = 0 end
+						local e = 1 - (1 - k) ^ 3
+						if not sp.blade then part.Size = full * math.max(e, 0.02) end
+						part.CFrame = CFrame.new(chestPos):Lerp(final, e)
+						if k > 0.3 and not a.sparked then
+							a.sparked = true
+							K.flame(final.Position, V3(0, 1, 0), 0.6 * s, 0.3, ACC, Color3.new(1, 1, 1))
+						end
+					end
+				end
+			end
+		end
+		if not hulk and not shocked then
+			shocked = true
+			K.shock(chestPos, 16 * s, 0.9, ACC)
+		end
+
+		-- orbital overlay
+		if orbitLabel and orbital then
+			orbitLabel.Text = "ORBITAL CANNON ONLINE  -  HULKBUSTER DROP  " .. math.floor(math.clamp(asmT / TOTAL, 0, 1) * 100) .. "%"
+		end
+		if flash then
+			flashT = math.max(0, flashT - dt * 2.5)
+			flash.BackgroundTransparency = 1 - flashT * 0.8
+		end
+
+		-- weapons: repulsors / side lasers
+		if firing and assembled >= 1 and not jet then
+			fireT -= dt
+			if fireT <= 0 then
+				fireT = over and 0.04 or 0.07
+				local aim = K.aim(fig)
+				if sideAmt > 0.9 then
+					for _, c in ipairs(sideParts) do
+						local muzzle = c.part.Position + c.part.CFrame.LookVector * (c.spec.size.Z * s / 2)
+						local dir = (aim - muzzle).Unit
+						local r = K.cast(fig, muzzle, dir, 600)
+						local hit = r and r.Position or (muzzle + dir * 600)
+						K.tracer(muzzle, hit, 0.32 * s, LASER, 0.12)
+						K.flame(muzzle, dir, 0.9 * s, 0.1, Color3.new(1, 1, 1), LASER)
+						if r then K.flame(hit, r.Normal, 0.9 * s, 0.2, Color3.new(1, 1, 1), LASER) end
+					end
+				else
+					armSide = -armSide
+					local pa = palms[armSide > 0 and "Right Arm" or "Left Arm"]
+					if pa then
+						local muzzle = pa.part.Position
+						local dir = (aim - muzzle).Unit
+						local r = K.cast(fig, muzzle, dir, 220 * s)
+						local hit = r and r.Position or (muzzle + dir * 160 * s)
+						K.tracer(muzzle, hit, 0.18 * s, ACC, 0.14)
+						K.flame(muzzle, dir, 1.1 * s, 0.08, Color3.new(1, 1, 1), ACC)
+						if r then K.flame(hit, r.Normal, 0.7 * s, 0.15) end
+					end
+				end
+			end
+		end
+
+		-- chest unibeam (hold C: charge, then a continuous beam)
+		if beamHeld and assembled >= 1 and not jet and now >= beamCd then
+			beamT += dt
+			if beamT >= 0.8 then
+				local muzzle = (torso.CFrame * CFrame.new(0, 0.45 * s, -1.0 * s)).Position
+				local aim = K.aim(fig)
+				local dir = (aim - muzzle).Unit
+				local r = K.cast(fig, muzzle, dir, 700)
+				local hit = r and r.Position or (muzzle + dir * 700)
+				local w = (1 + 0.15 * math.sin(now * 40)) * s
+				if not beam then
+					beam = K.part({ neon = true, color = Color3.new(1, 1, 1), size = V3(1, 1, 1) })
+					beamGlow = K.part({ neon = true, color = ACC, size = V3(1, 1, 1), tr = 0.55 })
+				end
+				local cf = CFrame.lookAt((muzzle + hit) / 2, hit)
+				local len = (hit - muzzle).Magnitude
+				beam.Size, beam.CFrame = V3(0.7 * w, 0.7 * w, len), cf
+				beamGlow.Size, beamGlow.CFrame = V3(2.0 * w, 2.0 * w, len), cf
+				beamFx -= dt
+				if beamFx <= 0 then
+					beamFx = 0.12
+					K.flame(hit, r and r.Normal or -dir, 2.2 * s, 0.3, Color3.new(1, 1, 1), ACC)
+					K.shock(hit, 6 * s, 0.25, ACC)
+				end
+				if beamT > 4.8 then
+					beamHeld = false
+					beamCd = now + 4
+				end
+			end
+		else
+			if beam then
+				beam:Destroy()
+				beamGlow:Destroy()
+				beam, beamGlow = nil, nil
+				beamCd = now + 2
+			end
+			beamT = 0
+		end
+
+		-- lock-on markers
+		if locking and assembled >= 1 then
+			scanT -= dt
+			if scanT <= 0 then
+				scanT = 0.12
+				local vp = camera.ViewportSize
+				local cen = vp / 2
+				local cand = {}
+				for _, p in ipairs(Players:GetPlayers()) do
+					local r2 = p ~= plr and p.Character and p.Character:FindFirstChild("HumanoidRootPart")
+					if r2 and (r2.Position - root.Position).Magnitude < 500 then
+						local sp3, on = camera:WorldToViewportPoint(r2.Position)
+						if on and sp3.Z > 0 then
+							local d2 = (Vector2.new(sp3.X, sp3.Y) - cen).Magnitude
+							if d2 < vp.Y * 0.4 then table.insert(cand, { part = r2, d = d2 }) end
+						end
+					end
+				end
+				table.sort(cand, function(x, y) return x.d < y.d end)
+				table.clear(lockList)
+				for i = 1, math.min(#cand, 6) do table.insert(lockList, cand[i].part) end
+			end
+		end
+		for i = 1, math.max(#markers, #lockList) do
+			local part = lockList[i]
+			if part and part.Parent then
+				markers[i] = markers[i] or newMarker()
+				local sp3, on = camera:WorldToViewportPoint(part.Position)
+				markers[i].Visible = on and sp3.Z > 0
+				markers[i].Position = UDim2.fromOffset(sp3.X, sp3.Y)
+			elseif markers[i] then
+				markers[i].Visible = false
+			end
+		end
+
+		-- micro-missile queue and flight
+		for i = #queue, 1, -1 do
+			local q = queue[i]
+			if now >= q.t then
+				if q.pod.Parent then
+					local pp = q.pod
+					local side = pp.Position - root.Position
+					local vel = pp.CFrame.UpVector * 55 * s + side.Unit * 12 * s + rng:NextUnitVector() * 6 * s
+					K.launch(fig, pp.Position + pp.CFrame.UpVector * 0.8 * s, vel, q.pos, q.tpart, s, 18)
+				end
+				table.remove(queue, i)
+			end
+		end
+		K.stepRockets(dt, now, fig, s)
+
+		-- energy shield + drones
+		if dome then
+			if shieldAmt > 0.02 then
+				dome.Transparency = 0.86 + 0.06 * math.sin(t * 4) + (1 - shieldAmt) * 0.14
+				dome.Size = V3(1, 1, 1) * 9 * s * shieldAmt
+				dome.CFrame = CFrame.new(root.Position + V3(0, 0.5 * s, 0))
+			else
+				dome.Transparency = 1
+			end
+			for i, d in ipairs(drones) do
+				if shieldAmt > 0.02 then
+					local ang = t * 1.6 + i * 2.094
+					d.Transparency = 0
+					d.CFrame = CFrame.new(root.Position + V3(math.cos(ang) * 5.5 * s, 1.5 * s + math.sin(t * 2 + i) * 0.4 * s, math.sin(ang) * 5.5 * s))
+				else
+					d.Transparency = 1
+				end
+			end
+		end
+
+		-- overdrive glow
+		if over and math.floor(now * 20) % 3 == 0 then
+			for _, a in ipairs(pods) do
+				K.flame(a.part.Position, V3(0, 1, 0), 1.0 * s, 0.35, Color3.fromRGB(255, 230, 120), Color3.fromRGB(255, 120, 20))
+			end
+		end
+
+		-- stomp landing (also the Hulkbuster's landing)
+		if slam and now - slam.born > 0.3 and onGround then
+			local feet = root.Position - V3(0, 3 * s, 0)
+			K.shock(feet, 36 * s, 0.6, Color3.fromRGB(255, 170, 80))
+			for _ = 1, 8 do K.flame(feet, V3(rng:NextNumber(-1, 1), 0.4, rng:NextNumber(-1, 1)).Unit, 1.6 * s, 0.5) end
+			slam = nil
+		end
+
+		-- jet thrust
+		if jet and vel.Magnitude > 10 * s then
+			local back = -root.CFrame.LookVector
+			for _, a in ipairs(parts) do
+				if a.spec.booster or a.spec.foot then
+					K.flame(a.part.Position - a.part.CFrame.UpVector * 0.7 * s, back, 1.1 * s, 0.3)
+				end
+			end
+		end
+
+		K.step(dt, now)
+	end
+
+	m.Destroy = function(fig)
+		endOrbital()
+		for _, a in ipairs(parts) do pcall(function() a.part:Destroy() end) end
+		if dome then pcall(function() dome:Destroy() end) end
+		if beam then pcall(function() beam:Destroy() end) end
+		if beamGlow then pcall(function() beamGlow:Destroy() end) end
+		for _, d in pairs(drones) do pcall(function() d:Destroy() end) end
+		K.clear()
+		if hudGui then pcall(function() hudGui:Destroy() end) end
+		table.clear(parts); table.clear(pods); table.clear(palms); table.clear(sideParts)
+		table.clear(queue); table.clear(lockList); table.clear(markers); table.clear(drones)
+		dome, beam, beamGlow, hudGui = nil, nil, nil, nil
+		if fig then
+			local hum = fig:FindFirstChildOfClass("Humanoid")
+			if hum then hum.PlatformStand = false hum.AutoRotate = true end
+		end
+		Host.SetScale(prevScale)
+	end
+
+	return m
+end
+
+local function buildSerpent()
+	local K = makeKit()
+	local rng, V3 = K.rng, Vector3.new
+	local m = {
+		ModuleType = "MOVESET",
+		Name = "SERPENT",
+		InternalName = "SERPENT",
+		Assets = {},
+		Description = "Hidden serpent.\nMove - fly where the camera points\nM1 - open/close the mouth (2s)\nF - laser (20s)\nE - rockets (10s)\nSpace - dash (20s)\nShift - boost (stamina)\nBackspace - exit",
+	}
+	local N, D = 26, 4.2 -- body segments and the spacing between them
+	local BLACK, DEEP, PALE = Color3.fromRGB(18, 18, 22), Color3.fromRGB(140, 18, 34), Color3.fromRGB(255, 150, 150)
+	local CD = { Dash = 20, Mouth = 2, Laser = 20, Rockets = 10 }
+	local cdAt = { Dash = 0, Mouth = 0, Laser = 0, Rockets = 0 }
+	local pos, segs, spikes, claws, eyes, fangs = {}, {}, {}, {}, {}, {}
+	local skull, jaw, tailSpike, beam, hudGui, labels
+	local dirv, t0 = V3(0, 0, -1), 0
+	local mouthWant, mouthAmt = false, 0
+	local laserStage, laserAt, dashUntil = 0, 0, 0
+	local stam, locked, prevScale = 1, false, 1
+	local impactT = 0
+
+	local function destroyBeam()
+		if beam then
+			pcall(function() beam:Destroy() end)
+			beam = nil
+		end
+	end
+
+	m.Init = function(fig)
+		prevScale = scaleValue
+		Host.SetScale(SIZE_MIN) -- the pilot is shrunk; the serpent is the visible body
+		t0 = os.clock()
+		dirv = camera.CFrame.LookVector
+		stam, locked, mouthWant, mouthAmt, laserStage = 1, false, false, 0, 0
+		for k in pairs(cdAt) do cdAt[k] = 0 end
+		local root = fig:FindFirstChild("HumanoidRootPart")
+		local head = root and (root.Position + V3(0, 4, 0)) or V3(0, 10, 0)
+		for i = 0, N do pos[i] = head - dirv * D * i end
+
+		for i = 1, N do
+			local w = 4.6 - 3.6 * (i / N) ^ 0.8
+			segs[i] = K.part({ size = V3(w, w * 0.85, D * 1.25), color = (i % 2 == 0) and BLACK or DEEP })
+			if i % 3 == 0 then
+				spikes[i] = K.part({ wedge = true, size = V3(0.6, 1.5, 1.2) * (1 - 0.6 * i / N), color = DEEP })
+			end
+		end
+		skull = K.part({ size = V3(5, 3.4, 5.6), color = BLACK })
+		jaw = K.part({ size = V3(4.2, 0.9, 4.4), color = DEEP })
+		for _ = 1, 2 do
+			table.insert(eyes, K.part({ ball = true, neon = true, size = V3(0.9, 0.9, 0.9), color = PALE }))
+			table.insert(fangs, K.part({ wedge = true, size = V3(0.5, 1.4, 0.5), color = Color3.fromRGB(235, 235, 235) }))
+		end
+		for i = 1, 4 do claws[i] = K.part({ size = V3(0.8, 0.8, 6.5), color = BLACK }) end
+		tailSpike = K.part({ wedge = true, size = V3(1.6, 1.6, 4), color = DEEP })
+
+		-- cooldown panel (red and black, a number shows while a move recharges)
+		hudGui = makeHud()
+		local list = Instance.new("Frame")
+		list.AnchorPoint = Vector2.new(0, 0.5)
+		list.Position = UDim2.new(0, 14, 0.5, 0)
+		list.Size = UDim2.fromOffset(230, 5 * 34)
+		list.BackgroundTransparency = 1
+		list.Parent = hudGui
+		local rows = {
+			{ "Space", "Dash", "Dash" }, { "Click", "Mouth", "Mouth" }, { "F", "Laser", "Laser" },
+			{ "E", "Rockets", "Rockets" }, { "Shift", "Boost", nil },
+		}
+		labels = {}
+		for i, r in ipairs(rows) do
+			local f = Instance.new("Frame")
+			f.Position = UDim2.fromOffset(0, (i - 1) * 34)
+			f.Size = UDim2.fromOffset(230, 30)
+			f.BackgroundColor3 = Color3.fromRGB(10, 0, 0)
+			f.BackgroundTransparency = 0.1
+			f.BorderSizePixel = 0
+			f.Parent = list
+			local st = Instance.new("UIStroke")
+			st.Color = Color3.fromRGB(200, 60, 70)
+			st.Parent = f
+			local tl = Instance.new("TextLabel")
+			tl.Position = UDim2.fromOffset(10, 0)
+			tl.Size = UDim2.new(1, -10, 1, 0)
+			tl.BackgroundTransparency = 1
+			tl.Font = Enum.Font.GothamBold
+			tl.TextSize = 14
+			tl.TextColor3 = PALE
+			tl.TextXAlignment = Enum.TextXAlignment.Left
+			tl.Parent = f
+			labels[i] = { tl = tl, row = r }
+		end
+
+		local function bind(name, title, fn, ...)
+			ContextActions:BindAction(name, fn, true, ...)
+			ContextActions:SetTitle(name, title)
+		end
+		bind("Uhhhhhh_SerpMouth", "M1", function(_, state)
+			local now = os.clock()
+			if state == Enum.UserInputState.Begin and now >= cdAt.Mouth then
+				mouthWant = not mouthWant
+				cdAt.Mouth = now + CD.Mouth
+			end
+		end, Enum.UserInputType.MouseButton1)
+		bind("Uhhhhhh_SerpLaser", "F", function(_, state)
+			local now = os.clock()
+			if state == Enum.UserInputState.Begin and laserStage == 0 and now >= cdAt.Laser then
+				laserStage, laserAt = 1, now
+				cdAt.Laser = now + CD.Laser
+			end
+		end, Enum.KeyCode.F)
+		bind("Uhhhhhh_SerpRockets", "E", function(_, state)
+			local now = os.clock()
+			if state ~= Enum.UserInputState.Begin or now < cdAt.Rockets then return end
+			local f = Host.Figure
+			if not f then return end
+			cdAt.Rockets = now + CD.Rockets
+			local aim = K.aim(f)
+			for i = 1, 8 do
+				local c = claws[(i - 1) % 4 + 1]
+				if c then
+					K.launch(f, c.Position, dirv * 60 + rng:NextUnitVector() * 22, aim, nil, 1.6, 16)
+				end
+			end
+		end, Enum.KeyCode.E)
+		bind("Uhhhhhh_SerpExit", "Exit", function(_, state)
+			if state == Enum.UserInputState.Begin then task.spawn(Host.UseMoveset, "Banisher") end
+		end, Enum.KeyCode.Backspace)
+		Log("SERPENT awakened")
+	end
+
+	m.Update = function(dt, fig)
+		local root = fig:FindFirstChild("HumanoidRootPart")
+		local hum = fig:FindFirstChildOfClass("Humanoid")
+		if not (root and hum and skull) then return end
+		local now = os.clock()
+		local t = now - t0
+		hum.PlatformStand = true
+
+		-- flight, boost stamina and dash
+		local move = hum.MoveDirection
+		local look = camera.CFrame.LookVector
+		local moving = move.Magnitude > 0.1
+		local boosting = false
+		if moving and UserInputService:IsKeyDown(Enum.KeyCode.LeftShift) and not locked and stam > 0 then
+			boosting = true
+			stam = math.max(0, stam - dt / 5)
+			if stam <= 0 then locked = true end
+		else
+			stam = math.min(1, stam + dt / 8)
+			if locked and stam >= 1 then locked = false end
+		end
+		if UserInputService:IsKeyDown(Enum.KeyCode.Space) and now >= cdAt.Dash and not UserInputService:GetFocusedTextBox() then
+			cdAt.Dash = now + CD.Dash
+			dashUntil = now + 0.3
+			K.shock(pos[0], 16, 0.4, PALE)
+		end
+		local want = moving and (look + move * 0.5).Unit or dirv
+		dirv = dirv:Lerp(want, math.min(1, dt * 3))
+		if dirv.Magnitude < 0.01 then dirv = look end
+		dirv = dirv.Unit
+		local spd = moving and (55 + (boosting and 55 or 0)) or 0
+		if now < dashUntil then spd = 240 end
+		root.AssemblyLinearVelocity = dirv * spd
+		root.AssemblyAngularVelocity = V3()
+		root.CFrame = CFrame.lookAlong(root.Position, dirv)
+		pos[0] = root.Position + V3(0, 4, 0)
+
+		-- the body follows the head, each segment keeping its distance
+		for i = 1, N do
+			local v = pos[i] - pos[i - 1]
+			if v.Magnitude < 1e-3 then v = -dirv end
+			pos[i] = pos[i - 1] + v.Unit * D
+		end
+		local right = dirv:Cross(V3(0, 1, 0))
+		if right.Magnitude < 0.05 then right = V3(1, 0, 0) end
+		right = right.Unit
+		local function wave(i)
+			if i <= 0 then return V3() end
+			return right * math.sin(t * 3 - i * 0.55) * 2.2 * math.min(1, i / 6)
+		end
+		for i = 1, N do
+			local p, prev = pos[i] + wave(i), pos[i - 1] + wave(i - 1)
+			segs[i].CFrame = CFrame.lookAt(p, prev)
+			if spikes[i] then
+				local h = V3(0, segs[i].Size.Y / 2 + 0.4, 0)
+				spikes[i].CFrame = CFrame.lookAt(p + h, prev + h)
+			end
+		end
+		local tp = pos[N] + wave(N)
+		tailSpike.CFrame = CFrame.lookAt(tp, tp + (pos[N] - pos[N - 1]))
+
+		-- head, jaw, eyes, fangs and claws
+		local target = (mouthWant or laserStage > 0) and 1 or 0
+		mouthAmt += (target - mouthAmt) * math.min(1, dt * 8)
+		local hcf = CFrame.lookAlong(pos[0], dirv)
+		skull.CFrame = hcf
+		jaw.CFrame = hcf * CFrame.new(0, -1.6, -0.6) * CFrame.Angles(-mouthAmt * 0.8, 0, 0) * CFrame.new(0, -0.1, -2.0)
+		for i = 1, 2 do
+			local sx = (i == 1) and -1 or 1
+			eyes[i].CFrame = hcf * CFrame.new(sx * 1.5, 0.8, -2.4)
+			fangs[i].CFrame = hcf * CFrame.new(sx * 1.3, -1.9, -2.7)
+		end
+		for i, c in ipairs(claws) do
+			local side = (i <= 2) and -1 or 1
+			local yo = (i % 2 == 1) and 0.9 or -0.5
+			local sway = math.sin(t * 2 + i) * 0.15
+			c.CFrame = hcf * CFrame.new(side * 3.3, yo, -1) * CFrame.Angles(0, -side * (0.35 + mouthAmt * 0.5 + sway), 0) * CFrame.new(0, 0, -3.2)
+		end
+
+		-- laser: 2s charge, 5s beam
+		if laserStage == 1 then
+			if math.floor(now * 20) % 2 == 0 then K.flame(pos[0] + dirv * 4, dirv, 1.6, 0.2, PALE, DEEP) end
+			if now - laserAt >= 2 then laserStage, laserAt = 2, now end
+		elseif laserStage == 2 then
+			local muzzle = pos[0] + dirv * 4.5
+			local r = K.cast(fig, muzzle, dirv, 600)
+			local hit = r and r.Position or (muzzle + dirv * 600)
+			if not beam then
+				beam = K.part({ neon = true, color = PALE, size = V3(1, 1, 1), tr = 0.05 })
+			end
+			beam.Size = V3(3.2, 3.2, (hit - muzzle).Magnitude)
+			beam.CFrame = CFrame.lookAt((muzzle + hit) / 2, hit)
+			impactT -= dt
+			if impactT <= 0 then
+				impactT = 0.12
+				K.flame(hit, r and r.Normal or -dirv, 3, 0.3, Color3.new(1, 1, 1), DEEP)
+				K.shock(hit, 10, 0.25, PALE)
+			end
+			if now - laserAt >= 5 then
+				laserStage = 0
+				destroyBeam()
+			end
+		end
+
+		-- cooldown panel
+		if labels then
+			for _, l in ipairs(labels) do
+				local key, name, cd = l.row[1], l.row[2], l.row[3]
+				if cd then
+					local rem = cdAt[cd] - now
+					l.tl.Text = "[" .. key .. "] " .. name .. (rem > 0 and ("      " .. math.ceil(rem)) or "")
+					l.tl.TextTransparency = rem > 0 and 0.45 or 0
+				else
+					l.tl.Text = "[" .. key .. "] " .. name .. "   " .. (locked and "RECHARGING" or (math.floor(stam * 100) .. "%"))
+					l.tl.TextTransparency = locked and 0.45 or 0
+				end
+			end
+		end
+
+		K.stepRockets(dt, now, fig, 1.6)
+		K.step(dt, now)
+	end
+
+	m.Destroy = function(fig)
+		destroyBeam()
+		local function kill(p) if p then pcall(function() p:Destroy() end) end end
+		for _, p in pairs(segs) do kill(p) end
+		for _, p in pairs(spikes) do kill(p) end
+		for _, p in pairs(claws) do kill(p) end
+		for _, p in pairs(eyes) do kill(p) end
+		for _, p in pairs(fangs) do kill(p) end
+		kill(skull) kill(jaw) kill(tailSpike)
+		skull, jaw, tailSpike = nil, nil, nil
+		table.clear(segs); table.clear(spikes); table.clear(claws); table.clear(eyes); table.clear(fangs)
+		K.clear()
+		if hudGui then pcall(function() hudGui:Destroy() end) end
+		hudGui, labels = nil, nil
+		if fig then
+			local hum = fig:FindFirstChildOfClass("Humanoid")
+			if hum then hum.PlatformStand = false end
+		end
+		Host.SetScale(prevScale)
+	end
+
+	return m
+end
+
+---------------------------------------------------------------------
+-- SKINWALKER: copies other players' looks (colours + accessory meshes), shapeshifts between them, claws.
+-- Visual only. It never copies a name or chat, just the avatar's look.
+---------------------------------------------------------------------
+local function buildSkinwalker()
+	local K = makeKit()
+	local rng, V3 = K.rng, Vector3.new
+	local m = {
+		ModuleType = "MOVESET",
+		Name = "SKINWALKER",
+		InternalName = "SKINWALKER",
+		Assets = {},
+		Description = "Copy other players' looks.\nF - copy the player under your crosshair (or the nearest)\nG - shapeshift into the next player\nR - back to your own look\nC - claws, M1 - slash\nBackspace - exit\nEmotes: /e wave, /e point, /e cheer ...",
+	}
+	local DEFAULT = Color3.fromRGB(163, 162, 165)
+	local PALE = Color3.fromRGB(255, 150, 150)
+	local LIMB_OF = {
+		Head = "Head", Torso = "Torso", UpperTorso = "Torso", LowerTorso = "Torso", HumanoidRootPart = "Torso",
+		["Left Arm"] = "Left Arm", LeftUpperArm = "Left Arm", LeftLowerArm = "Left Arm", LeftHand = "Left Arm",
+		["Right Arm"] = "Right Arm", RightUpperArm = "Right Arm", RightLowerArm = "Right Arm", RightHand = "Right Arm",
+		["Left Leg"] = "Left Leg", LeftUpperLeg = "Left Leg", LeftLowerLeg = "Left Leg", LeftFoot = "Left Leg",
+		["Right Leg"] = "Right Leg", RightUpperLeg = "Right Leg", RightLowerLeg = "Right Leg", RightFoot = "Right Leg",
+	}
+	local COLOR_FROM = {
+		Head = { "Head" }, Torso = { "UpperTorso", "Torso" },
+		["Left Arm"] = { "LeftUpperArm", "Left Arm" }, ["Right Arm"] = { "RightUpperArm", "Right Arm" },
+		["Left Leg"] = { "LeftUpperLeg", "Left Leg" }, ["Right Leg"] = { "RightUpperLeg", "Right Leg" },
+	}
+
+	local accParts, clawParts = {}, {}
+	local selfSnap, curSnap
+	local colorFrom, colorTo, colorT = {}, {}, 1
+	local colorStep = 0
+	local clawsOn, clawAmt, slashT, tipLast = false, 0, 0, nil
+	local twitchAt, twitchT, cycleIdx = 0, 0, 0
+	local prevScale = 1
+
+	local function snapshot(c, label)
+		local snap = { name = label or c.Name, colors = {}, accs = {} }
+		for limb, names in pairs(COLOR_FROM) do
+			for _, n in ipairs(names) do
+				local p = c:FindFirstChild(n)
+				if p and p:IsA("BasePart") then
+					snap.colors[limb] = p.Color
+					break
+				end
+			end
+		end
+		for _, acc in ipairs(c:GetChildren()) do
+			if acc:IsA("Accessory") and #snap.accs < 10 then
+				local h = acc:FindFirstChild("Handle")
+				if h and h:IsA("BasePart") then
+					local w = h:FindFirstChildWhichIsA("Weld")
+					local other = w and ((w.Part0 == h) and w.Part1 or w.Part0)
+					local limb = (other and LIMB_OF[other.Name]) or "Head"
+					local off = other and other.CFrame:ToObjectSpace(h.CFrame) or CFrame.new()
+					local meshId, texId, scale
+					if h:IsA("MeshPart") then
+						meshId, texId = h.MeshId, h.TextureID
+						local ms = h.MeshSize
+						scale = V3(h.Size.X / math.max(ms.X, 1e-3), h.Size.Y / math.max(ms.Y, 1e-3), h.Size.Z / math.max(ms.Z, 1e-3))
+					else
+						local sm = h:FindFirstChildOfClass("SpecialMesh")
+						if sm then meshId, texId, scale = sm.MeshId, sm.TextureId, sm.Scale end
+					end
+					if meshId and meshId ~= "" then
+						table.insert(snap.accs, { limb = limb, off = off, size = h.Size, meshId = meshId, texId = texId or "", scale = scale, color = h.Color })
+					end
+				end
+			end
+		end
+		return snap
+	end
+
+	local function clearAccs()
+		for _, e in ipairs(accParts) do pcall(function() e.part:Destroy() end) end
+		table.clear(accParts)
+	end
+
+	local function buildAccs(snap)
+		clearAccs()
+		for _, a in ipairs(snap.accs) do
+			local p = K.part({ size = a.size, color = a.color })
+			p.Transparency = 1
+			local sm = Instance.new("SpecialMesh")
+			sm.MeshType = Enum.MeshType.FileMesh
+			sm.MeshId = a.meshId
+			sm.TextureId = a.texId
+			sm.Scale = a.scale
+			sm.Parent = p
+			table.insert(accParts, { part = p, a = a, born = os.clock() })
+		end
+	end
+
+	local function sendColors(map)
+		local list = {}
+		for name, col in pairs(map) do
+			local b = blocks[name]
+			if b and b.Parent then table.insert(list, { Part = b, Color = col, UnionColoring = false }) end
+		end
+		if #list > 0 then task.spawn(rep, "SyncColor", list) end
+	end
+
+	local function applySnap(snap, quiet)
+		curSnap = snap
+		for _, name in ipairs(ORDER) do
+			colorFrom[name] = colorTo[name] or DEFAULT
+			colorTo[name] = snap.colors[name] or DEFAULT
+		end
+		colorT = 0
+		buildAccs(snap)
+		local f = Host.Figure
+		local root = f and f:FindFirstChild("HumanoidRootPart")
+		if root and not quiet then
+			K.shock(root.Position, 14, 0.5, Color3.fromRGB(10, 10, 12))
+			for _ = 1, 8 do
+				K.flame(root.Position + V3(0, 1, 0), rng:NextUnitVector(), 2.2, 0.6, Color3.new(0, 0, 0), Color3.fromRGB(45, 45, 55))
+			end
+			Log("skinwalker: now looks like " .. tostring(snap.name))
+		end
+	end
+
+	local function pickTarget(fig)
+		local ray = camera:ViewportPointToRay(camera.ViewportSize.X / 2, camera.ViewportSize.Y / 2)
+		local r = K.cast(fig, ray.Origin, ray.Direction, 400)
+		if r then
+			local model = r.Instance:FindFirstAncestorOfClass("Model")
+			local p = model and Players:GetPlayerFromCharacter(model)
+			if p and p ~= plr then return p end
+		end
+		local root = fig:FindFirstChild("HumanoidRootPart")
+		local best, bestD = nil, 150
+		for _, p in ipairs(Players:GetPlayers()) do
+			local r2 = p ~= plr and p.Character and p.Character:FindFirstChild("HumanoidRootPart")
+			if r2 and root then
+				local d = (r2.Position - root.Position).Magnitude
+				if d < bestD then best, bestD = p, d end
+			end
+		end
+		return best
+	end
+
+	local function others()
+		local list = {}
+		for _, p in ipairs(Players:GetPlayers()) do
+			if p ~= plr and p.Character and p.Character:FindFirstChild("Head") then table.insert(list, p) end
+		end
+		return list
+	end
+
+	m.Init = function(fig)
+		prevScale = scaleValue
+		colorFrom, colorTo = {}, {}
+		clawsOn, clawAmt, slashT, tipLast = false, 0, 0, nil
+		selfSnap = snapshot(char, "yourself")
+		applySnap(selfSnap, true)
+		for i = 1, 6 do
+			clawParts[i] = K.part({ size = V3(0.1, 0.1, 1), color = Color3.fromRGB(28, 28, 32) })
+			clawParts[i].Transparency = 1
+		end
+
+		local function bind(name, title, fn, ...)
+			ContextActions:BindAction(name, fn, true, ...)
+			ContextActions:SetTitle(name, title)
+		end
+		local function press(f)
+			return function(_, state)
+				if state == Enum.UserInputState.Begin then f() end
+			end
+		end
+		bind("Uhhhhhh_SkinCopy", "F", press(function()
+			local f = Host.Figure
+			local p = f and pickTarget(f)
+			if p and p.Character then
+				applySnap(snapshot(p.Character, p.DisplayName))
+			else
+				Log("skinwalker: nobody close enough to copy")
+			end
+		end), Enum.KeyCode.F)
+		bind("Uhhhhhh_SkinNext", "G", press(function()
+			local list = others()
+			if #list == 0 then
+				Log("skinwalker: nobody to shapeshift into")
+				return
+			end
+			cycleIdx = cycleIdx % #list + 1
+			local p = list[cycleIdx]
+			applySnap(snapshot(p.Character, p.DisplayName))
+		end), Enum.KeyCode.G)
+		bind("Uhhhhhh_SkinSelf", "R", press(function() applySnap(selfSnap) end), Enum.KeyCode.R)
+		bind("Uhhhhhh_SkinClaws", "C", press(function() clawsOn = not clawsOn end), Enum.KeyCode.C)
+		bind("Uhhhhhh_SkinSlash", "M1", press(function()
+			if clawsOn and slashT <= 0 then slashT = 0.35 end
+		end), Enum.UserInputType.MouseButton1)
+		bind("Uhhhhhh_SkinExit", "Exit", press(function() task.spawn(Host.UseMoveset, "Banisher") end), Enum.KeyCode.Backspace)
+		Log("SKINWALKER ready: F copies whoever you look at")
+	end
+
+	m.Update = function(dt, fig)
+		local root = fig:FindFirstChild("HumanoidRootPart")
+		local torso = fig:FindFirstChild("Torso")
+		local hum = fig:FindFirstChildOfClass("Humanoid")
+		if not (root and torso and hum) then return end
+		local s = fig:GetScale()
+		local now = os.clock()
+
+		hum.PlatformStand = false
+		hum.WalkSpeed = 16 * math.max(s, 1)
+		hum.JumpPower = 50 * math.max(s, 1)
+
+		-- shapeshift: limb colours change in steps, new accessories fade in
+		if colorT < 1 then
+			colorT = math.min(1, colorT + dt / 0.7)
+			colorStep += dt
+			if colorStep >= 0.12 or colorT >= 1 then
+				colorStep = 0
+				local map = {}
+				for _, name in ipairs(ORDER) do
+					map[name] = (colorFrom[name] or DEFAULT):Lerp(colorTo[name] or DEFAULT, colorT)
+				end
+				sendColors(map)
+			end
+		end
+		for _, e in ipairs(accParts) do
+			local limb = fig:FindFirstChild(e.a.limb)
+			if limb then
+				e.part.Size = e.a.size
+				e.part.CFrame = limb.CFrame * e.a.off
+				e.part.Transparency = math.clamp(1 - (now - e.born) / 0.6, 0, 1)
+			end
+		end
+
+		-- walk cycle plus an uncanny head: it follows the nearest player and twitches now and then
+		local vel = root.AssemblyLinearVelocity
+		local planar = V3(vel.X, 0, vel.Z).Magnitude / math.max(s, 1)
+		local phase = now * (3 + planar * 0.25)
+		local swing = math.sin(phase) * 0.75 * math.min(planar / 8, 1)
+		local armL, armR = CFrame.Angles(-swing * 0.6, 0, -0.06), CFrame.Angles(swing * 0.6, 0, 0.06)
+		local legL, legR = CFrame.Angles(swing, 0, 0), CFrame.Angles(-swing, 0, 0)
+		if hum.FloorMaterial == Enum.Material.Air then
+			legL, legR = CFrame.Angles(0.3, 0, 0.1), CFrame.Angles(-0.2, 0, -0.1)
+		end
+		if slashT > 0 then
+			slashT = math.max(0, slashT - dt)
+			local p = 1 - slashT / 0.35
+			armR = CFrame.Angles(math.rad(170) - math.rad(150) * p ^ 0.6, 0, 0.1)
+		end
+		local yaw = 0
+		local near, nearD = nil, 60
+		for _, p in ipairs(Players:GetPlayers()) do
+			local r2 = p ~= plr and p.Character and p.Character:FindFirstChild("HumanoidRootPart")
+			if r2 then
+				local d = (r2.Position - root.Position).Magnitude
+				if d < nearD then near, nearD = r2, d end
+			end
+		end
+		if near then
+			local rel = root.CFrame:PointToObjectSpace(near.Position)
+			yaw = math.clamp(math.atan2(-rel.X, -rel.Z), -1.2, 1.2)
+		end
+		if now >= twitchAt then
+			twitchAt, twitchT = now + rng:NextNumber(3, 6), 0.15
+		end
+		local twitch = 0
+		if twitchT > 0 then
+			twitchT -= dt
+			twitch = rng:NextNumber(-0.35, 0.35)
+		end
+		local function setJ(j, X) if j then j.Transform = j.C0:Inverse() * X * j.C1 end end
+		setJ(root:FindFirstChild("RootJoint"), CFrame.new(0, math.abs(math.sin(phase)) * 0.04 * s * math.min(planar / 8, 1), 0))
+		setJ(torso:FindFirstChild("Neck"), CFrame.new(0, 1.5 * s, 0) * CFrame.Angles(0.05, yaw + twitch, twitch * 0.5))
+		setJ(torso:FindFirstChild("Left Shoulder"), CFrame.new(-1.5 * s, 1 * s, 0) * armL * CFrame.new(0, -1 * s, 0))
+		setJ(torso:FindFirstChild("Right Shoulder"), CFrame.new(1.5 * s, 1 * s, 0) * armR * CFrame.new(0, -1 * s, 0))
+		setJ(torso:FindFirstChild("Left Hip"), CFrame.new(-0.5 * s, -1 * s, 0) * legL * CFrame.new(0, -1 * s, 0))
+		setJ(torso:FindFirstChild("Right Hip"), CFrame.new(0.5 * s, -1 * s, 0) * legR * CFrame.new(0, -1 * s, 0))
+
+		-- claws: three blades per hand, extending and retracting
+		clawAmt += ((clawsOn and 1 or 0) - clawAmt) * math.min(1, dt * 9)
+		local len = math.max(0.05, 2.6 * s * clawAmt)
+		local tip
+		for i, c in ipairs(clawParts) do
+			local hand = fig:FindFirstChild(i <= 3 and "Left Arm" or "Right Arm")
+			if hand then
+				local x = (((i - 1) % 3) - 1) * 0.28 * s
+				local cf = hand.CFrame * CFrame.new(x, -1.05 * s - len / 2, 0) * CFrame.Angles(math.rad(90), 0, 0)
+				c.Size = V3(0.1 * s, 0.1 * s, len)
+				c.CFrame = cf
+				c.Transparency = clawAmt < 0.04 and 1 or 0
+				if i == 5 then tip = (hand.CFrame * CFrame.new(0, -1.05 * s - len, 0)).Position end
+			end
+		end
+		if slashT > 0 and tip and tipLast then
+			K.tracer(tipLast, tip, 0.25 * s, Color3.fromRGB(235, 235, 245), 0.2)
+		end
+		tipLast = (slashT > 0) and tip or nil
+
+		K.step(dt, now)
+	end
+
+	m.Destroy = function(fig)
+		clearAccs()
+		for _, c in pairs(clawParts) do pcall(function() c:Destroy() end) end
+		table.clear(clawParts)
+		K.clear()
+		local reset = {}
+		for _, name in ipairs(ORDER) do reset[name] = DEFAULT end
+		sendColors(reset)
+		if fig then
+			local hum = fig:FindFirstChildOfClass("Humanoid")
+			if hum then hum.PlatformStand = false end
+		end
+	end
+
+	return m
+end
+
+do
+	local function reg(id, label, mod)
+		Entries.byId[id] = { id = id, m = mod, kind = "MOVESET", label = label, hidden = true }
+	end
+	reg("mech", "MECH", buildSuit(false))
+	reg("hulk", "HULKBUSTER", buildSuit(true))
+	reg("serpent", "SERPENT", buildSerpent())
+	reg("skinwalker", "SKINWALKER", buildSkinwalker())
+end
+
+local inflight = 0 -- F3X batches in flight (shared with the replication loop below)
+---------------------------------------------------------------------
+-- EXTRAS: limb failsafe, emotes, shadow clones, giant creature, mist aura, local fog
+-- These run on top of whatever moveset is active.
+---------------------------------------------------------------------
+local Extras = { emote = nil, clones = 0, giant = false, mist = false, fog = false }
+local XK = makeKit()
+local xparts = {}
+local extraConns = {}
+local PALE_X = Color3.fromRGB(255, 150, 150)
+
+local function xpart(spec)
+	local p = XK.part(spec)
+	table.insert(xparts, p)
+	return p
+end
+
+local function xfree(list)
+	for _, p in ipairs(list) do
+		pcall(function() p:Destroy() end)
+		for i = #xparts, 1, -1 do
+			if xparts[i] == p then table.remove(xparts, i) end
+		end
+	end
+end
+
+-- limb failsafe: if anyone resizes, moves or deletes the limb blocks, put them back
+local FAILSAFE = { Enabled = true, Interval = 1.0, SizeTol = 0.06, PosTol = 1.5 }
+local failsafeAt = 0
+local function failsafeStep()
+	if not FAILSAFE.Enabled or not figure then return false end
+	local now = os.clock()
+	if now < failsafeAt then return false end
+	failsafeAt = now + FAILSAFE.Interval
+	local resize, recreate = {}, {}
+	for name, part in pairs(blocks) do
+		local limb = figure:FindFirstChild(name)
+		if limb then
+			if part.Parent then
+				local want = limbSize(name)
+				if (part.Size - want).Magnitude > FAILSAFE.SizeTol then
+					table.insert(resize, { Part = part, CFrame = limb.CFrame * LIMBS[name].rot, Size = want })
+				end
+				local sent = lastSent[part]
+				if sent and (part.Position - sent.Position).Magnitude > FAILSAFE.PosTol then
+					lastSent[part] = nil -- the normal loop sends it again
+				end
+			else
+				table.insert(recreate, name)
+			end
+		end
+	end
+	if #resize == 0 and #recreate == 0 then return false end
+	inflight += 1
+	task.spawn(function()
+		if #resize > 0 then
+			Log("failsafe: reset " .. #resize .. " limb block(s)")
+			rep("SyncResize", resize)
+			for _, r in ipairs(resize) do lastSent[r.Part] = nil end
+		end
+		for _, name in ipairs(recreate) do
+			local limb = figure and figure:FindFirstChild(name)
+			if limb then
+				local b = createPart("Normal", limb.CFrame * LIMBS[name].rot)
+				if b then
+					blocks[name] = b
+					rep("SyncResize", { { Part = b, CFrame = b.CFrame, Size = limbSize(name) } })
+					Log("failsafe: rebuilt the " .. name .. " block")
+				end
+			end
+		end
+		inflight -= 1
+	end)
+	return true
+end
+
+-- emotes: arm/head/torso overlays blended on top of the current pose
+local A = CFrame.Angles
+local EMOTES = {
+	wave = { len = 2.8, pose = function(t) return { R = A(0, 0, math.rad(150) + math.sin(t * 9) * 0.45), H = A(0, 0, math.sin(t * 3) * 0.06) } end },
+	point = { len = 2.2, pose = function() return { R = A(math.rad(95), 0, 0), H = A(0, math.rad(-12), 0) } end },
+	cheer = { len = 2.6, pose = function(t)
+		return { R = A(0, 0, math.rad(160) + math.sin(t * 10) * 0.15), L = A(0, 0, -(math.rad(160) + math.sin(t * 10 + 1) * 0.15)), H = A(math.rad(-10), 0, 0) }
+	end },
+	salute = { len = 2.4, pose = function() return { R = A(math.rad(35), 0, math.rad(150)) } end },
+	shrug = { len = 2.0, pose = function(t)
+		local k = math.sin(math.min(t / 0.4, 1) * math.pi / 2)
+		return { R = A(0, 0, math.rad(35) * k), L = A(0, 0, -math.rad(35) * k), H = A(0, 0, math.rad(8) * k) }
+	end },
+	bow = { len = 2.4, pose = function(t)
+		local k = math.sin(math.clamp(t / 2.4, 0, 1) * math.pi)
+		return { B = A(-math.rad(42) * k, 0, 0), H = A(-math.rad(12) * k, 0, 0) }
+	end },
+	beckon = { len = 2.8, pose = function(t) return { R = A(math.rad(75), 0, 0) * A(0, 0, math.sin(t * 8) * 0.45) } end },
+	laugh = { len = 2.8, pose = function(t)
+		return {
+			R = A(math.rad(40), 0, math.rad(15)), L = A(math.rad(40), 0, -math.rad(15)),
+			H = A(math.rad(-22) + math.sin(t * 22) * 0.08, 0, 0), B = A(math.sin(t * 22) * 0.04, 0, 0),
+		}
+	end },
+}
+
+local function jset(j, X, a)
+	if j then j.Transform = j.Transform:Lerp(j.C0:Inverse() * X * j.C1, a) end
+end
+
+local function emoteStep(dt)
+	local e = Extras.emote
+	if not e then return end
+	local torso = figure and figure:FindFirstChild("Torso")
+	local root = figure and figure:FindFirstChild("HumanoidRootPart")
+	if not (torso and root) then
+		Extras.emote = nil
+		return
+	end
+	e.t += dt
+	if e.t >= e.def.len or (e.t > 0.5 and fHum and fHum.MoveDirection.Magnitude > 0.1) then
+		Extras.emote = nil -- moving cancels it, like a normal emote
+		return
+	end
+	local s = figure:GetScale()
+	local blend = math.min(1, e.t / 0.2, (e.def.len - e.t) / 0.2)
+	local p = e.def.pose(e.t)
+	if p.R then jset(torso:FindFirstChild("Right Shoulder"), CFrame.new(1.5 * s, 1 * s, 0) * p.R * CFrame.new(0, -1 * s, 0), blend) end
+	if p.L then jset(torso:FindFirstChild("Left Shoulder"), CFrame.new(-1.5 * s, 1 * s, 0) * p.L * CFrame.new(0, -1 * s, 0), blend) end
+	if p.H then jset(torso:FindFirstChild("Neck"), CFrame.new(0, 1.5 * s, 0) * p.H, blend) end
+	if p.B then jset(root:FindFirstChild("RootJoint"), p.B, blend) end
+end
+
+function Host.Emote(name)
+	name = tostring(name or ""):lower()
+	if name == "stop" then
+		Extras.emote = nil
+		return
+	end
+	local def = EMOTES[name]
+	if def then
+		Extras.emote = { def = def, t = 0 }
+	else
+		Log("unknown emote '" .. name .. "' (wave, point, cheer, salute, shrug, bow, beckon, laugh, stop)")
+	end
+end
+
+local lastEmoteAt = 0
+local function chatEmote(text)
+	local low = tostring(text):lower()
+	local cmd = low:match("^/e%s+(%w+)") or low:match("^/emote%s+(%w+)")
+	if cmd and os.clock() - lastEmoteAt > 0.3 then
+		lastEmoteAt = os.clock()
+		Host.Emote(cmd)
+	end
+end
+table.insert(extraConns, chatEvent.Event:Connect(function(p, text)
+	if p == plr then chatEmote(text) end
+end))
+table.insert(extraConns, plr.Chatted:Connect(chatEmote))
+
+-- shadow clones: delayed copies of your pose standing beside you
+local hist, histFig = {}, nil
+local cloneSets = {}
+local function setClones(n)
+	for _, set in ipairs(cloneSets) do
+		local list = {}
+		for _, p in pairs(set) do table.insert(list, p) end
+		xfree(list)
+	end
+	table.clear(cloneSets)
+	Extras.clones = n
+	for i = 1, n do
+		local set = {}
+		for _, name in ipairs(ORDER) do
+			set[name] = xpart({ size = limbSize(name), color = Color3.fromRGB(35, 35, 42), tr = 0.3 })
+		end
+		cloneSets[i] = set
+	end
+end
+
+local function clonesStep(now)
+	if Extras.clones <= 0 or not figure then return end
+	if histFig ~= figure then
+		table.clear(hist)
+		histFig = figure
+	end
+	local root = figure:FindFirstChild("HumanoidRootPart")
+	if not root then return end
+	local entry = { t = now, root = root.CFrame }
+	for _, name in ipairs(ORDER) do
+		local l = figure:FindFirstChild(name)
+		entry[name] = l and l.CFrame or root.CFrame
+	end
+	table.insert(hist, entry)
+	while #hist > 1 and now - hist[1].t > 3 do table.remove(hist, 1) end
+	local s = figure:GetScale()
+	for i, set in ipairs(cloneSets) do
+		local target = now - 0.22 * i
+		local sample = hist[1]
+		for k = #hist, 1, -1 do
+			if hist[k].t <= target then
+				sample = hist[k]
+				break
+			end
+		end
+		local lat = ((i % 2 == 1) and -1 or 1) * (4 + 3 * math.floor((i - 1) / 2)) * s
+		local off = CFrame.new(sample.root.RightVector * lat)
+		for name, part in pairs(set) do
+			part.Size = limbSize(name)
+			part.CFrame = off * sample[name] * LIMBS[name].rot
+		end
+	end
+end
+
+-- giant creature: the limbs merge into a spider-like beast that walks with you
+local G
+local function giantDestroy()
+	if not G then return end
+	local list = { G.body, G.back, G.head }
+	for _, e in ipairs(G.eyes) do table.insert(list, e) end
+	for _, leg in ipairs(G.legs) do
+		table.insert(list, leg.up)
+		table.insert(list, leg.low)
+	end
+	xfree(list)
+	G = nil
+end
+
+local function groundAt(p)
+	local r = XK.cast(figure, p + Vector3.new(0, 25, 0), Vector3.new(0, -1, 0), 80)
+	return r and r.Position or (p - Vector3.new(0, 7, 0))
+end
+
+local function giantBuild()
+	giantDestroy()
+	local V3 = Vector3.new
+	local dark, wine = Color3.fromRGB(22, 22, 26), Color3.fromRGB(70, 12, 24)
+	G = { legs = {}, eyes = {} }
+	G.body = xpart({ size = V3(10, 4, 14), color = dark })
+	G.back = xpart({ ball = true, size = V3(9, 6, 11), color = wine })
+	G.head = xpart({ ball = true, size = V3(5, 4.5, 5), color = dark })
+	for _ = 1, 2 do
+		table.insert(G.eyes, xpart({ ball = true, neon = true, size = V3(1.1, 1.1, 1.1), color = PALE_X }))
+	end
+	local zs = { -4, 0, 4.5 }
+	for i = 1, 6 do
+		G.legs[i] = {
+			side = (i <= 3) and -1 or 1,
+			z = zs[(i - 1) % 3 + 1],
+			up = xpart({ size = V3(1.6, 1.6, 9), color = dark }),
+			low = xpart({ size = V3(1.2, 1.2, 9), color = wine }),
+			stepT = 1,
+		}
+	end
+end
+
+local function solveLeg(h, f, L)
+	local d = f - h
+	if d.Magnitude < 0.01 then return h + Vector3.new(0, -L, 0), h + Vector3.new(0, -2 * L, 0) end
+	local dist = math.min(d.Magnitude, 2 * L - 0.05)
+	local dir = d.Unit
+	local up = Vector3.new(0, 1, 0)
+	local bend = up - dir * dir:Dot(up)
+	if bend.Magnitude < 0.05 then bend = Vector3.new(1, 0, 0) end
+	local knee = h + dir * (dist / 2) + bend.Unit * math.sqrt(math.max(0, L * L - (dist / 2) ^ 2))
+	return knee, h + dir * dist
+end
+
+local function giantStep(dt)
+	if not G or not figure then return end
+	local root = figure:FindFirstChild("HumanoidRootPart")
+	if not root then return end
+	local V3 = Vector3.new
+	local want = root.Position + V3(0, 7, 0)
+	G.pos = G.pos and G.pos:Lerp(want, math.min(1, dt * 6)) or want
+	local flat = V3(root.CFrame.LookVector.X, 0, root.CFrame.LookVector.Z)
+	if flat.Magnitude < 0.01 then flat = G.look or V3(0, 0, -1) end
+	flat = flat.Unit
+	G.look = G.look and G.look:Lerp(flat, math.min(1, dt * 5)).Unit or flat
+	local cf = CFrame.lookAlong(G.pos, G.look)
+	G.body.CFrame = cf
+	G.back.CFrame = cf * CFrame.new(0, 2.5, 6)
+	G.head.CFrame = cf * CFrame.new(0, 0.8, -8)
+	G.eyes[1].CFrame = cf * CFrame.new(-1.3, 1.6, -10.2)
+	G.eyes[2].CFrame = cf * CFrame.new(1.3, 1.6, -10.2)
+	local stepping = 0
+	for _, leg in ipairs(G.legs) do
+		if leg.stepT < 1 then stepping += 1 end
+	end
+	for _, leg in ipairs(G.legs) do
+		local hip = (cf * CFrame.new(leg.side * 4.2, -0.5, leg.z)).Position
+		local rest = groundAt((cf * CFrame.new(leg.side * 12, 0, leg.z * 1.3)).Position)
+		if not leg.foot then leg.foot = rest end
+		if leg.stepT >= 1 then
+			if stepping < 2 and (leg.foot - rest).Magnitude > 4.5 then
+				leg.from, leg.to, leg.stepT = leg.foot, rest, 0
+				stepping += 1
+			end
+		else
+			leg.stepT = math.min(1, leg.stepT + dt / 0.22)
+			leg.foot = leg.from:Lerp(leg.to, leg.stepT) + V3(0, math.sin(math.pi * leg.stepT) * 3, 0)
+		end
+		local knee, foot = solveLeg(hip, leg.foot, 9)
+		leg.up.CFrame = CFrame.lookAt((hip + knee) / 2, knee)
+		leg.low.CFrame = CFrame.lookAt((knee + foot) / 2, foot)
+	end
+end
+
+-- mist aura: a few dark wisps drifting around you (small, so it never blocks anyone's view)
+local wisps = {}
+local function setMist(on)
+	local old = {}
+	for _, w in ipairs(wisps) do table.insert(old, w.part) end
+	xfree(old)
+	table.clear(wisps)
+	Extras.mist = on
+	if not on then return end
+	for i = 1, 14 do
+		local sz = 2.5 + (i % 4) * 0.9
+		table.insert(wisps, {
+			part = xpart({ ball = true, size = Vector3.new(sz, sz, sz), color = Color3.fromRGB(8, 8, 12), tr = 0.6 }),
+			r = 3 + (i * 7 % 6), a = i * 0.9, sp = 0.3 + (i % 5) * 0.08, h = (i % 7) / 7,
+		})
+	end
+end
+
+local function mistStep(now)
+	if not Extras.mist or not figure then return end
+	local root = figure:FindFirstChild("HumanoidRootPart")
+	if not root then return end
+	local s = figure:GetScale()
+	for _, w in ipairs(wisps) do
+		local ph = (now * w.sp * 0.3 + w.h) % 1
+		local ang = w.a + now * w.sp
+		w.part.CFrame = CFrame.new(root.Position + Vector3.new(math.cos(ang) * w.r * s, (ph * 7 - 2.5) * s, math.sin(ang) * w.r * s))
+	end
+end
+
+-- local fog: only changes YOUR lighting, nobody else sees it
+local fogSaved
+local function setFog(on)
+	local L = game:GetService("Lighting")
+	Extras.fog = on
+	if on and not fogSaved then
+		local atm = L:FindFirstChildOfClass("Atmosphere")
+		fogSaved = { fs = L.FogStart, fe = L.FogEnd, fc = L.FogColor, atm = atm, created = atm == nil }
+		if not atm then
+			atm = Instance.new("Atmosphere")
+			atm.Parent = L
+			fogSaved.atm = atm
+		else
+			fogSaved.old = { d = atm.Density, o = atm.Offset, c = atm.Color, de = atm.Decay, g = atm.Glare, h = atm.Haze }
+		end
+		atm.Density, atm.Offset, atm.Glare, atm.Haze = 0.55, 0.2, 0, 3
+		atm.Color, atm.Decay = Color3.fromRGB(8, 8, 12), Color3.fromRGB(0, 0, 0)
+		L.FogStart, L.FogEnd, L.FogColor = 20, 240, Color3.fromRGB(5, 5, 8)
+	elseif not on and fogSaved then
+		local f = fogSaved
+		fogSaved = nil
+		L.FogStart, L.FogEnd, L.FogColor = f.fs, f.fe, f.fc
+		if f.created then
+			if f.atm then f.atm:Destroy() end
+		elseif f.atm and f.old then
+			local a = f.atm
+			a.Density, a.Offset, a.Color, a.Decay, a.Glare, a.Haze = f.old.d, f.old.o, f.old.c, f.old.de, f.old.g, f.old.h
+		end
+	end
+end
+
+function Host.Extra(name, on)
+	name = tostring(name):lower()
+	if on == nil then on = true end
+	if name == "failsafe" then
+		FAILSAFE.Enabled = on
+	elseif name == "clones" then
+		setClones(on and 3 or 0)
+	elseif name == "giant" then
+		Extras.giant = on
+		if on then giantBuild() else giantDestroy() end
+	elseif name == "mist" then
+		setMist(on)
+	elseif name == "fog" then
+		setFog(on)
+	else
+		Log("unknown extra '" .. name .. "' (failsafe, clones, giant, mist, fog)")
+		return
+	end
+	Log("extra " .. name .. ": " .. (on and "on" or "off"))
+end
+
+local function extrasStep(dt, now)
+	emoteStep(dt)
+	clonesStep(now)
+	giantStep(dt)
+	mistStep(now)
+end
+
+local function extrasDestroy()
+	for _, c in ipairs(extraConns) do pcall(function() c:Disconnect() end) end
+	table.clear(extraConns)
+	setFog(false)
+	for _, p in ipairs(xparts) do pcall(function() p:Destroy() end) end
+	table.clear(xparts)
+	table.clear(cloneSets)
+	table.clear(wisps)
+	G = nil
+	Extras.emote = nil
+end
+
+
+
+---------------------------------------------------------------------
+-- Spawn the limb blocks
+---------------------------------------------------------------------
+buildFigure(realRoot.CFrame * CFrame.new(0, 0, -6))
+Host.Figure = figure
+Host.saved = { ws = realHum.WalkSpeed, jp = realHum.JumpPower, jh = realHum.JumpHeight, subject = camera.CameraSubject }
+
+local ready = false
+do
+	local resize = {}
+	for _, name in ipairs(ORDER) do
+		local b = createPart("Normal", figure:FindFirstChild(name).CFrame * LIMBS[name].rot)
+		blocks[name] = b
+		if b then
+			lastSent[b] = b.CFrame
+			table.insert(resize, { Part = b, CFrame = b.CFrame, Size = limbSize(name) })
+		end
+	end
+	rep("SyncResize", resize)
+	Log("limb blocks created: " .. #resize .. " of " .. #ORDER)
+end
+
+realHum.WalkSpeed = 0
+realHum.JumpPower = 0
+realHum.JumpHeight = 0
+camera.CameraSubject = fHum
+
+task.spawn(function()
+	initAccessories()
+	ready = true
+end)
+
+---------------------------------------------------------------------
+-- GUI
+---------------------------------------------------------------------
+local guiConns = {}
+local function toColor(v, default)
+	if typeof(v) == "Color3" then return v end
+	if type(v) == "string" then
+		local hex = v:gsub("#", "")
+		if #hex == 6 then
+			local r, g, b = tonumber(hex:sub(1, 2), 16), tonumber(hex:sub(3, 4), 16), tonumber(hex:sub(5, 6), 16)
+			if r and g and b then return Color3.fromRGB(r, g, b) end
+		end
+	elseif type(v) == "table" and #v >= 3 then
+		return Color3.fromRGB(v[1], v[2], v[3])
+	end
+	return default
+end
+local theme = type(_G.UhhhhhhTheme) == "table" and _G.UhhhhhhTheme or {}
+local BACK = toColor(theme.Back, Color3.new(0, 0, 0))
+local TEXT = toColor(theme.Text, Color3.new(1, 1, 1))
+local FORE = toColor(theme.Fore, nil)
+local PANEL = BACK:Lerp(TEXT, 0.07)
+local BTN = BACK:Lerp(TEXT, 0.12)
+local MUTED = TEXT:Lerp(BACK, 0.5)
+
+local accents = {}
+local function accentColor() return FORE or Color3.fromHSV((os.clock() * 0.12) % 1, 0.7, 1) end
+local function accent(inst, prop)
+	table.insert(accents, { inst, prop })
+	inst[prop] = accentColor()
+end
+
+local function newGui(name, order)
+	local g = Instance.new("ScreenGui")
+	g.Name = name
+	g.ResetOnSpawn = false
+	g.DisplayOrder = order
+	g.IgnoreGuiInset = true
+	pcall(function() g.Parent = (gethui and gethui()) or game:GetService("CoreGui") end)
+	if not g.Parent then g.Parent = plr:WaitForChild("PlayerGui") end
+	return g
+end
+local gui = newGui("F3XHostGui", 999)
+local moveGui = newGui("F3XHostMoves", 998)
+
+local function round(inst, r)
+	local c = Instance.new("UICorner")
+	c.CornerRadius = UDim.new(0, r or 6)
+	c.Parent = inst
+end
+local function vlist(parent, pad)
+	local l = Instance.new("UIListLayout")
+	l.Padding = UDim.new(0, pad or 4)
+	l.SortOrder = Enum.SortOrder.LayoutOrder
+	l.Parent = parent
+	return l
+end
+local function mkButton(parent, text, h, bg)
+	local b = Instance.new("TextButton")
+	b.Size = UDim2.new(1, 0, 0, h or 30)
+	b.BackgroundColor3 = bg or BTN
+	b.BorderSizePixel = 0
+	b.Text = text
+	b.TextColor3 = TEXT
+	b.Font = Enum.Font.Gotham
+	b.TextSize = 13
+	b.TextTruncate = Enum.TextTruncate.AtEnd
+	b.AutoButtonColor = true
+	b.Parent = parent
+	round(b, 6)
+	return b
+end
+local function mkLabel(parent, text, h, color, bold)
+	local l = Instance.new("TextLabel")
+	l.Size = UDim2.new(1, 0, 0, h or 18)
+	l.BackgroundTransparency = 1
+	l.Text = text
+	l.TextColor3 = color or MUTED
+	l.Font = bold and Enum.Font.GothamBold or Enum.Font.Gotham
+	l.TextSize = 12
+	l.TextXAlignment = Enum.TextXAlignment.Left
+	l.TextWrapped = true
+	l.Parent = parent
+	return l
+end
+
+-- config widgets the modules build their option menus with (Util_Create*)
+local function newSignal() return Instance.new("BindableEvent") end
+function Widgets.Text(parent, text, size, align)
+	local l = mkLabel(parent, tostring(text), 0, MUTED, false)
+	l.AutomaticSize = Enum.AutomaticSize.Y
+	l.Size = UDim2.new(1, 0, 0, 0)
+	l.TextSize = math.clamp(size or 12, 10, 14)
+	l.TextXAlignment = align or Enum.TextXAlignment.Left
+	return l
+end
+function Widgets.Button(parent, text)
+	local be = newSignal()
+	local b = mkButton(parent, tostring(text), 28)
+	b.MouseButton1Click:Connect(function() be:Fire() end)
+	return { Activated = be.Event, Changed = be.Event, Instance = b }
+end
+function Widgets.Switch(parent, label, initial)
+	local val = not not initial
+	local be = newSignal()
+	local b = mkButton(parent, "", 28)
+	local function refresh()
+		b.Text = tostring(label) .. ": " .. (val and "ON" or "OFF")
+		b.BackgroundColor3 = val and BTN:Lerp(accentColor(), 0.35) or BTN
+	end
+	b.MouseButton1Click:Connect(function()
+		val = not val
+		refresh()
+		be:Fire(val)
+	end)
+	refresh()
+	return { Changed = be.Event, Instance = b }
+end
+function Widgets.Dropdown(parent, label, options, index)
+	local idx = index or 1
+	local be = newSignal()
+	local b = mkButton(parent, "", 28)
+	local function refresh() b.Text = tostring(label) .. ": " .. tostring(options[idx]) end
+	b.MouseButton1Click:Connect(function()
+		idx = idx % #options + 1
+		refresh()
+		be:Fire(idx)
+	end)
+	refresh()
+	return { Changed = be.Event, Instance = b }
+end
+function Widgets.Slider(parent, label, value, min, max, step)
+	local be = newSignal()
+	local holder = Instance.new("Frame")
+	holder.Size = UDim2.new(1, 0, 0, 40)
+	holder.BackgroundTransparency = 1
+	holder.Parent = parent
+	local lab = mkLabel(holder, "", 16, TEXT, false)
+	local track = Instance.new("Frame")
+	track.Size = UDim2.new(1, 0, 0, 16)
+	track.Position = UDim2.fromOffset(0, 22)
+	track.BackgroundColor3 = BTN
+	track.BorderSizePixel = 0
+	track.Parent = holder
+	round(track, 6)
+	local fill = Instance.new("Frame")
+	fill.BorderSizePixel = 0
+	fill.Parent = track
+	round(fill, 6)
+	accent(fill, "BackgroundColor3")
+	local cur = value
+	local function show()
+		lab.Text = tostring(label) .. ": " .. string.format("%g", math.floor(cur * 1000 + 0.5) / 1000)
+		fill.Size = UDim2.new(math.clamp((cur - min) / math.max(max - min, 1e-6), 0, 1), 0, 1, 0)
+	end
+	local dragging = false
+	local function setX(x)
+		local t = math.clamp((x - track.AbsolutePosition.X) / math.max(track.AbsoluteSize.X, 1), 0, 1)
+		local v = min + (max - min) * t
+		if step and step > 0 then v = math.floor(v / step + 0.5) * step end
+		v = math.clamp(v, min, max)
+		if v ~= cur then
+			cur = v
+			be:Fire(v)
+		end
+		show()
+	end
+	track.InputBegan:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+			dragging = true
+			setX(input.Position.X)
+			input.Changed:Connect(function()
+				if input.UserInputState == Enum.UserInputState.End then dragging = false end
+			end)
+		end
+	end)
+	table.insert(guiConns, UserInputService.InputChanged:Connect(function(input)
+		if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
+			setX(input.Position.X)
+		end
+	end))
+	show()
+	return { Changed = be.Event, Instance = holder }
+end
+function Widgets.Textbox(parent, text, placeholder, height)
+	local tb = Instance.new("TextBox")
+	tb.Size = UDim2.new(1, 0, 0, 28)
+	tb.BackgroundColor3 = BTN
+	tb.BorderSizePixel = 0
+	tb.Text = tostring(text or "")
+	tb.PlaceholderText = tostring(placeholder or "")
+	tb.TextColor3 = TEXT
+	tb.Font = Enum.Font.Gotham
+	tb.TextSize = 13
+	tb.ClearTextOnFocus = false
+	tb.Parent = parent
+	round(tb, 6)
+	return tb
+end
+function Widgets.Separator(parent)
+	local f = Instance.new("Frame")
+	f.Size = UDim2.new(1, 0, 0, 1)
+	f.BackgroundColor3 = MUTED
+	f.BorderSizePixel = 0
+	f.Parent = parent
+	return f
+end
+function Widgets.Canvas(parent)
+	local f = Instance.new("Frame")
+	f.Size = UDim2.new(1, 0, 0, 100)
+	f.BackgroundTransparency = 1
+	f.Parent = parent
+	return f
+end
+Widgets.ScrollCanvas = Widgets.Canvas
+
+-- main window
+local main = Instance.new("Frame")
+main.Name = "Main"
+main.Size = UDim2.fromOffset(250, 0)
+main.AutomaticSize = Enum.AutomaticSize.Y
+main.Position = UDim2.fromOffset(14, 80)
+main.BackgroundColor3 = BACK
+main.BorderSizePixel = 0
+main.Parent = gui
+round(main, 10)
+local mainStroke = Instance.new("UIStroke")
+mainStroke.Thickness = 1.5
+mainStroke.Parent = main
+accent(mainStroke, "Color")
+vlist(main, 0)
+
+local title = Instance.new("Frame")
+title.Size = UDim2.new(1, 0, 0, 36)
+title.BackgroundColor3 = PANEL
+title.BorderSizePixel = 0
+title.LayoutOrder = 1
+title.Parent = main
+round(title, 10)
+local titleLabel = mkLabel(title, "F3X HOST", 36, nil, true)
+titleLabel.Size = UDim2.new(1, -76, 1, 0)
+titleLabel.Position = UDim2.fromOffset(12, 0)
+titleLabel.TextSize = 14
+accent(titleLabel, "TextColor3")
+local minBtn = mkButton(title, "-", 24)
+minBtn.Size = UDim2.fromOffset(26, 24)
+minBtn.Position = UDim2.new(1, -66, 0.5, -12)
+minBtn.Font = Enum.Font.GothamBold
+local closeBtn = mkButton(title, "x", 24, Color3.fromRGB(150, 45, 45))
+closeBtn.Size = UDim2.fromOffset(26, 24)
+closeBtn.Position = UDim2.new(1, -34, 0.5, -12)
+closeBtn.Font = Enum.Font.GothamBold
+
+do
+	local dragging, dragStart, startPos = false, nil, nil
+	title.InputBegan:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+			dragging, dragStart, startPos = true, input.Position, main.Position
+			input.Changed:Connect(function()
+				if input.UserInputState == Enum.UserInputState.End then dragging = false end
+			end)
+		end
+	end)
+	table.insert(guiConns, UserInputService.InputChanged:Connect(function(input)
+		if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
+			local d = input.Position - dragStart
+			main.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + d.X, startPos.Y.Scale, startPos.Y.Offset + d.Y)
+		end
+	end))
+end
+
+local body = Instance.new("ScrollingFrame")
+body.Size = UDim2.new(1, 0, 0, 320)
+body.BackgroundTransparency = 1
+body.BorderSizePixel = 0
+body.ScrollBarThickness = 3
+body.CanvasSize = UDim2.new()
+body.AutomaticCanvasSize = Enum.AutomaticSize.Y
+body.LayoutOrder = 2
+body.Parent = main
+local pad = Instance.new("UIPadding")
+pad.PaddingTop, pad.PaddingBottom = UDim.new(0, 6), UDim.new(0, 6)
+pad.PaddingLeft, pad.PaddingRight = UDim.new(0, 8), UDim.new(0, 8)
+pad.Parent = body
+vlist(body, 5)
+
+local statusLabel = mkLabel(body, "Idle", 18, MUTED, false)
+statusLabel.LayoutOrder = 0
+logLabel = mkLabel(body, table.concat(logLines, "\n"), 0, MUTED, false)
+logLabel.AutomaticSize = Enum.AutomaticSize.Y
+logLabel.Size = UDim2.new(1, 0, 0, 0)
+logLabel.TextSize = 10
+logLabel.LayoutOrder = 1
+
+local controls = Instance.new("Frame")
+controls.Size = UDim2.new(1, 0, 0, 44)
+controls.BackgroundTransparency = 1
+controls.LayoutOrder = 3
+controls.Parent = main
+local stopDanceBtn = mkButton(controls, "Stop dance", 32)
+stopDanceBtn.Size = UDim2.new(0.5, -10, 0, 32)
+stopDanceBtn.Position = UDim2.fromOffset(8, 6)
+local stopAllBtn = mkButton(controls, "Stop all", 32, Color3.fromRGB(150, 45, 45))
+stopAllBtn.Size = UDim2.new(0.5, -10, 0, 32)
+stopAllBtn.Position = UDim2.new(0.5, 2, 0, 6)
+
+local sections = {}
+local function addSection(titleText, order)
+	local holder = Instance.new("Frame")
+	holder.Size = UDim2.new(1, 0, 0, 0)
+	holder.AutomaticSize = Enum.AutomaticSize.Y
+	holder.BackgroundTransparency = 1
+	holder.LayoutOrder = order
+	holder.Parent = body
+	vlist(holder, 4)
+	local header = mkButton(holder, "", 34, PANEL)
+	header.Font = Enum.Font.GothamBold
+	header.TextXAlignment = Enum.TextXAlignment.Left
+	local hp = Instance.new("UIPadding")
+	hp.PaddingLeft = UDim.new(0, 10)
+	hp.Parent = header
+	header.LayoutOrder = 1
+	accent(header, "TextColor3")
+	local content = Instance.new("Frame")
+	content.Size = UDim2.new(1, 0, 0, 0)
+	content.AutomaticSize = Enum.AutomaticSize.Y
+	content.BackgroundTransparency = 1
+	content.Visible = false
+	content.LayoutOrder = 2
+	content.Parent = holder
+	vlist(content, 3)
+	local sec = { open = false }
+	local function refresh()
+		header.Text = (sec.open and "v  " or ">  ") .. titleText
+		content.Visible = sec.open
+	end
+	function sec.set(v) sec.open = v refresh() end
+	header.MouseButton1Click:Connect(function()
+		local want = not sec.open
+		for _, o in ipairs(sections) do o.set(false) end
+		sec.set(want)
+	end)
+	table.insert(sections, sec)
+	refresh()
+	return content
+end
+
+-- rig size
+do
+	local sc = addSection("Rig size", 1)
+	local valueLabel = mkLabel(sc, "Size: 1.00x", 18, TEXT, true)
+	valueLabel.LayoutOrder = 1
+	local track = Instance.new("Frame")
+	track.Size = UDim2.new(1, 0, 0, 24)
+	track.BackgroundColor3 = BTN
+	track.BorderSizePixel = 0
+	track.LayoutOrder = 2
+	track.Parent = sc
+	round(track, 6)
+	local fill = Instance.new("Frame")
+	fill.Size = UDim2.new(0.5, 0, 1, 0)
+	fill.BorderSizePixel = 0
+	fill.Parent = track
+	round(fill, 6)
+	accent(fill, "BackgroundColor3")
+	local pending, dragging = scaleValue, false
+	local span = math.log(SIZE_MAX / SIZE_MIN)
+	local function preview(v)
+		valueLabel.Text = string.format("Size: %.2fx", v)
+		fill.Size = UDim2.new(math.clamp(math.log(v / SIZE_MIN) / span, 0, 1), 0, 1, 0)
+	end
+	local function setFromX(x)
+		local t = math.clamp((x - track.AbsolutePosition.X) / math.max(track.AbsoluteSize.X, 1), 0, 1)
+		pending = math.clamp(math.floor(SIZE_MIN * math.exp(t * span) * 20 + 0.5) / 20, SIZE_MIN, SIZE_MAX)
+		preview(pending)
+	end
+	track.InputBegan:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+			dragging = true
+			setFromX(input.Position.X)
+			input.Changed:Connect(function()
+				if input.UserInputState == Enum.UserInputState.End then
+					dragging = false
+					Host.SetScale(pending)
+				end
+			end)
+		end
+	end)
+	table.insert(guiConns, UserInputService.InputChanged:Connect(function(input)
+		if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
+			setFromX(input.Position.X)
+		end
+	end))
+	local row = Instance.new("Frame")
+	row.Size = UDim2.new(1, 0, 0, 30)
+	row.BackgroundTransparency = 1
+	row.LayoutOrder = 3
+	row.Parent = sc
+	local rl = Instance.new("UIListLayout")
+	rl.FillDirection = Enum.FillDirection.Horizontal
+	rl.Padding = UDim.new(0, 4)
+	rl.SortOrder = Enum.SortOrder.LayoutOrder
+	rl.Parent = row
+	for i, v in ipairs({ 0.5, 1, 2, 4 }) do
+		local b = mkButton(row, v .. "x", 30)
+		b.Size = UDim2.new(0.25, -3, 1, 0)
+		b.LayoutOrder = i
+		b.MouseButton1Click:Connect(function() Host.SetScale(v) end)
+	end
+	showScale = function(v)
+		if not dragging then
+			pending = v
+			preview(v)
+		end
+	end
+	preview(scaleValue)
+end
+
+-- movesets and dances: a button per entry, plus "Opt" which builds the module's own Config menu (the variations)
+local entryButtons = {}
+local function buildList(sectionContent, list, onPick)
+	if #list == 0 then mkLabel(sectionContent, "None loaded. Check the UhhhhhhReanim folder.", 30) end
+	for i, e in ipairs(list) do
+		local holder = Instance.new("Frame")
+		holder.Size = UDim2.new(1, 0, 0, 0)
+		holder.AutomaticSize = Enum.AutomaticSize.Y
+		holder.BackgroundTransparency = 1
+		holder.LayoutOrder = i
+		holder.Parent = sectionContent
+		vlist(holder, 2)
+		local row = Instance.new("Frame")
+		row.Size = UDim2.new(1, 0, 0, 30)
+		row.BackgroundTransparency = 1
+		row.LayoutOrder = 1
+		row.Parent = holder
+		local b = mkButton(row, e.label, 30)
+		b.MouseButton1Click:Connect(function() task.spawn(onPick, e.id) end)
+		entryButtons[e.id] = b
+		if type(e.m.Config) == "function" then
+			b.Size = UDim2.new(1, -40, 1, 0)
+			local ob = mkButton(row, "Opt", 30)
+			ob.Size = UDim2.fromOffset(36, 30)
+			ob.Position = UDim2.new(1, -36, 0, 0)
+			local cfg
+			ob.MouseButton1Click:Connect(function()
+				if not cfg then
+					cfg = Instance.new("Frame")
+					cfg.Size = UDim2.new(1, 0, 0, 0)
+					cfg.AutomaticSize = Enum.AutomaticSize.Y
+					cfg.BackgroundColor3 = PANEL
+					cfg.BorderSizePixel = 0
+					cfg.LayoutOrder = 2
+					cfg.Parent = holder
+					round(cfg, 6)
+					local cp = Instance.new("UIPadding")
+					cp.PaddingTop, cp.PaddingBottom = UDim.new(0, 4), UDim.new(0, 4)
+					cp.PaddingLeft, cp.PaddingRight = UDim.new(0, 4), UDim.new(0, 4)
+					cp.Parent = cfg
+					vlist(cfg, 4)
+					local ok, err = pcall(e.m.Config, cfg)
+					if not ok then Log("options of " .. e.label .. ": " .. tostring(err)) end
+					if #cfg:GetChildren() <= 2 then
+						Widgets.Text(cfg, "No options. Changes apply the next time you start it.", 11)
+					end
+				else
+					cfg.Visible = not cfg.Visible
+				end
+			end)
+		end
+	end
+end
+do
+	local mc = addSection("Movesets (" .. #Entries.Movesets .. ")", 2)
+	local dc = addSection("Dances (" .. #Entries.Dances .. ")", 3)
+	local comboPos, comboLast = 0, 0
+	local function comboMatches(want, e)
+		if type(want) == "number" then return Entries.Movesets[want] == e end
+		return e ~= nil and (e.label == want or tostring(e.m.Name) == want)
+	end
+	local function pickMoveset(id)
+		local e = Entries.byId[id]
+		if os.clock() - comboLast > 10 then comboPos = 0 end
+		comboLast = os.clock()
+		if comboMatches(SERPENT_COMBO[comboPos + 1], e) then
+			comboPos += 1
+			if comboPos == #SERPENT_COMBO then
+				comboPos = 0
+				Log("secret moveset unlocked: SERPENT")
+				return Host.UseMoveset("serpent")
+			end
+		else
+			comboPos = comboMatches(SERPENT_COMBO[1], e) and 1 or 0
+		end
+		return Host.UseMoveset(id)
+	end
+	buildList(mc, Entries.Movesets, pickMoveset)
+	buildList(dc, Entries.Dances, Host.PlayDance)
+end
+
+-- rate limits
+do
+	local lc = addSection("Limits", 4)
+	mkLabel(lc, "Framerate", 18, TEXT, true)
+	local s1 = Widgets.Slider(lc, "Updates per second (0 = every frame)", LIMITS.SendFPS, 0, 60, 5)
+	s1.Changed:Connect(function(v) LIMITS.SendFPS = v end)
+	mkLabel(lc, "Block creation", 18, TEXT, true)
+	local s2 = Widgets.Slider(lc, "New blocks per second (0 = no limit)", LIMITS.CreatePerSec, 0, 30, 1)
+	s2.Changed:Connect(function(v) LIMITS.CreatePerSec = v end)
+	local s3 = Widgets.Slider(lc, "Created at once", LIMITS.CreateParallel, 1, 6, 1)
+	s3.Changed:Connect(function(v) LIMITS.CreateParallel = v end)
+end
+
+-- extras
+do
+	local xc = addSection("Extras", 5)
+	mkLabel(xc, "Safety", 18, TEXT, true)
+	local f1 = Widgets.Switch(xc, "Limb failsafe", FAILSAFE.Enabled)
+	f1.Changed:Connect(function(v) FAILSAFE.Enabled = v end)
+	mkLabel(xc, "Emotes (or type /e wave in chat)", 18, TEXT, true)
+	local names = { "wave", "point", "cheer", "salute", "shrug", "bow", "beckon", "laugh" }
+	local emoteIdx = 1
+	local dd = Widgets.Dropdown(xc, "Emote", names, 1)
+	dd.Changed:Connect(function(i) emoteIdx = i end)
+	local pb = Widgets.Button(xc, "Play emote")
+	pb.Activated:Connect(function() Host.Emote(names[emoteIdx]) end)
+	mkLabel(xc, "Forms and effects", 18, TEXT, true)
+	local sk = Widgets.Button(xc, "Skinwalker")
+	sk.Activated:Connect(function() task.spawn(Host.UseMoveset, "skinwalker") end)
+	for _, e in ipairs({
+		{ "clones", "Shadow clones" }, { "giant", "Giant creature" },
+		{ "mist", "Mist aura" }, { "fog", "Fog (only you see it)" },
+	}) do
+		local sw = Widgets.Switch(xc, e[2], false)
+		sw.Changed:Connect(function(v) Host.Extra(e[1], v) end)
+	end
+end
+
+local creditLabel = mkLabel(body, "Movesets, dances and animations: Uhhhhhh Reanimate by STEVETHEREALONE (MIT)", 44, MUTED, false)
+creditLabel.LayoutOrder = 99
+
+stopDanceBtn.MouseButton1Click:Connect(function() Host.StopDance() end)
+stopAllBtn.MouseButton1Click:Connect(function() task.spawn(Host.StopAll) end)
+local minimized = false
+minBtn.MouseButton1Click:Connect(function()
+	minimized = not minimized
+	body.Visible = not minimized
+	controls.Visible = not minimized
+	minBtn.Text = minimized and "+" or "-"
+end)
+closeBtn.MouseButton1Click:Connect(function() task.spawn(Host.Destroy) end)
+
+-- on-screen move buttons with short labels (title from SetTitle + the action name without the module prefix)
+local rail = Instance.new("Frame")
+rail.AnchorPoint = Vector2.new(1, 1)
+rail.Position = UDim2.new(1, -8, 1, -120)
+rail.Size = UDim2.fromOffset(250, 200)
+rail.BackgroundTransparency = 1
+rail.Visible = false
+rail.Parent = moveGui
+do
+	local grid = Instance.new("UIGridLayout")
+	grid.CellSize = UDim2.fromOffset(78, 32)
+	grid.CellPadding = UDim2.fromOffset(4, 4)
+	grid.FillDirection = Enum.FillDirection.Horizontal
+	grid.HorizontalAlignment = Enum.HorizontalAlignment.Right
+	grid.VerticalAlignment = Enum.VerticalAlignment.Bottom
+	grid.SortOrder = Enum.SortOrder.LayoutOrder
+	grid.Parent = rail
+end
+
+local function moveLabel(name, titleText)
+	local cleaned = name:gsub("^Uhhhhhh_", "")
+	local stripped = cleaned:match("^%u+%d*(%u%l+.*)$")
+	cleaned = stripped or cleaned
+	if titleText and titleText ~= "" and titleText:lower() ~= cleaned:lower() then
+		return titleText .. " " .. cleaned
+	end
+	return cleaned
+end
+
+refreshMoveButtons = function()
+	for _, ch in ipairs(rail:GetChildren()) do
+		if ch:IsA("TextButton") then ch:Destroy() end
+	end
+	local names = {}
+	for n in pairs(actions) do table.insert(names, n) end
+	table.sort(names)
+	rail.Visible = #names > 0 and currentMoveset ~= nil
+	for idx, name in ipairs(names) do
+		local a = actions[name]
+		local b = mkButton(rail, moveLabel(name, titles[name]), 32, PANEL:Lerp(BTN, 0.5))
+		b.TextSize = 11
+		b.LayoutOrder = idx
+		local stroke = Instance.new("UIStroke")
+		stroke.Thickness = 1
+		stroke.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+		stroke.Parent = b
+		accent(stroke, "Color")
+		local fake = { UserInputType = Enum.UserInputType.Touch, KeyCode = Enum.KeyCode.Unknown }
+		b.InputBegan:Connect(function(input)
+			if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+				task.spawn(a.func, name, Enum.UserInputState.Begin, fake)
+			end
+		end)
+		b.InputEnded:Connect(function(input)
+			if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+				pcall(a.func, name, Enum.UserInputState.End, fake)
+			end
+		end)
+	end
+end
+
+-- Konami pad: shown while Banisher is active (-> MECH) and while MECH is active (-> HULKBUSTER)
+local konamiIdx, konamiLast = 0, 0
+local function konamiTarget()
+	if bannerEntry and currentMovesetEntry == bannerEntry then return "mech", "MECH" end
+	if Entries.byId.mech and currentMovesetEntry == Entries.byId.mech then return "hulk", "HULKBUSTER" end
+	return nil
+end
+local function konamiFeed(tok)
+	local targetId, targetName = konamiTarget()
+	if not targetId then
+		konamiIdx = 0
+		return
+	end
+	if os.clock() - konamiLast > 4 then konamiIdx = 0 end
+	konamiLast = os.clock()
+	if tok == KONAMI[konamiIdx + 1] then
+		konamiIdx += 1
+		if konamiIdx == #KONAMI then
+			konamiIdx = 0
+			Log("code accepted: " .. targetName)
+			task.spawn(Host.UseMoveset, targetId)
+		end
+	else
+		konamiIdx = (tok == KONAMI[1]) and 1 or 0
+	end
+end
+
+local codePad = Instance.new("Frame")
+codePad.AnchorPoint = Vector2.new(0, 1)
+codePad.Position = UDim2.new(0, 10, 1, -120)
+codePad.Size = UDim2.fromOffset(170, 74)
+codePad.BackgroundTransparency = 1
+codePad.Visible = false
+codePad.Parent = moveGui
+do
+	local grid = Instance.new("UIGridLayout")
+	grid.CellSize = UDim2.fromOffset(52, 32)
+	grid.CellPadding = UDim2.fromOffset(4, 4)
+	grid.SortOrder = Enum.SortOrder.LayoutOrder
+	grid.Parent = codePad
+	for i, spec in ipairs({ { "Up", "U" }, { "Left", "L" }, { "Right", "R" }, { "Down", "D" }, { "B", "B" }, { "A", "A" } }) do
+		local b = mkButton(codePad, spec[1], 32, PANEL:Lerp(BTN, 0.5))
+		b.LayoutOrder = i
+		b.TextSize = 11
+		b.MouseButton1Click:Connect(function() konamiFeed(spec[2]) end)
+	end
+end
+do
+	local keymap = {
+		[Enum.KeyCode.Up] = "U", [Enum.KeyCode.Down] = "D", [Enum.KeyCode.Left] = "L",
+		[Enum.KeyCode.Right] = "R", [Enum.KeyCode.B] = "B", [Enum.KeyCode.A] = "A",
+	}
+	table.insert(inputConns, UserInputService.InputBegan:Connect(function(input)
+		if UserInputService:GetFocusedTextBox() then return end
+		local tok = keymap[input.KeyCode]
+		if tok then konamiFeed(tok) end
+	end))
+end
+
+-- accent animation, active marks, download marks and the status line
+local lastDlCheck = 0
+table.insert(guiConns, RunService.RenderStepped:Connect(function()
+	local ac = accentColor()
+	if not FORE then
+		for _, a in ipairs(accents) do
+			if a[1].Parent then a[1][a[2]] = ac end
+		end
+	end
+	local checkDl = os.clock() - lastDlCheck > 2
+	if checkDl then lastDlCheck = os.clock() end
+	for id, b in pairs(entryButtons) do
+		local e = Entries.byId[id]
+		local on = (e.kind == "MOVESET" and currentMovesetEntry == e) or (e.kind == "DANCE" and Host.currentDanceEntry == e)
+		if checkDl then e.missing = not assetsPresent(e.m.Assets) end
+		local want = (on and "* " or "") .. (e.missing and "(dl) " or "") .. e.label
+		if b.Text ~= want then b.Text = want end
+		b.BackgroundColor3 = on and BTN:Lerp(ac, 0.3) or BTN
+	end
+	codePad.Visible = konamiTarget() ~= nil and not paused
+	local s
+	if paused then
+		s = "Stopped"
+	elseif not currentMoveset then
+		s = "Idle"
+	else
+		s = "Moveset: " .. (currentMovesetEntry and currentMovesetEntry.label or "?")
+		if Host.currentDanceEntry then s = s .. "  Dance: " .. Host.currentDanceEntry.label end
+		if fxActive > 0 then s = s .. "  FX: " .. fxActive end
+	end
+	if statusLabel.Text ~= s then statusLabel.Text = s end
+end))
+
+---------------------------------------------------------------------
+-- Jump (held), main loop
+---------------------------------------------------------------------
+local jumpHeld = false
+RunService:BindToRenderStep("F3XHostJump", Enum.RenderPriority.Last.Value, function()
+	jumpHeld = realHum.Jump
+		or UserInputService:IsKeyDown(Enum.KeyCode.Space)
+		or UserInputService:IsGamepadButtonDown(Enum.UserInputType.Gamepad1, Enum.KeyCode.ButtonA)
+end)
+
+local lastSendAt = 0
+local frameCount = 0
+local conn
+conn = RunService.Heartbeat:Connect(function(dt)
+	if not running then conn:Disconnect() return end
+	if paused or not figure or not fHum then return end
+	frameCount += 1
+
+	-- your input drives the placeholder (jump is held, which Banisher's rocket boots need)
+	fHum:Move(realHum.MoveDirection, false)
+	fHum.Jump = jumpHeld
+
+	if currentMoveset then
+		safe("update " .. tostring(currentMoveset.Name), currentMoveset.Update, dt, figure)
+		if currentDance ~= _dance then
+			if _dance then safe("destroy " .. tostring(_dance.Name), _dance.Destroy, figure) end
+			_dance = currentDance
+			figure:SetAttribute("IsDancing", nil)
+			figure:SetAttribute("DanceInternalName", nil)
+			SetOverrideDanceMusic(nil)
+		end
+		if _dance then
+			if figure:GetAttribute("IsDancing") then
+				safe("update " .. tostring(_dance.Name), _dance.Update, dt, figure)
+			else
+				figure:SetAttribute("IsDancing", true)
+				figure:SetAttribute("DanceInternalName", _dance.InternalName)
+				safe("init " .. tostring(_dance.Name), _dance.Init, figure)
+			end
+		end
+	end
+
+	extrasStep(dt, os.clock())
+	if frameCount % 6 == 0 then auraStep() end
+	flameStep(os.clock())
+	if ready then refillPool() end
+
+	if inflight >= MAX_INFLIGHT then return end
+	if not scaleDirty and failsafeStep() then return end
+
+	-- rig size changed: resize the limb and accessory blocks
+	if scaleDirty then
+		scaleDirty = false
+		inflight += 1
+		task.spawn(function()
+			local list, meshes = {}, {}
+			for name, part in pairs(blocks) do
+				if part.Parent then
+					local src = figure and figure:FindFirstChild(name)
+					table.insert(list, { Part = part, CFrame = src and (src.CFrame * LIMBS[name].rot) or part.CFrame, Size = limbSize(name) })
+				end
+			end
+			for g, part in pairs(accBlocks) do
+				if part.Parent then
+					table.insert(list, { Part = part, CFrame = part.CFrame, Size = (ACC_SIZES[g] or Vector3.new(1, 1, 1)) * scaleValue })
+					local spec = AccSpecs[g]
+					if spec and spec.MeshId and spec.MeshId ~= "" then
+						table.insert(meshes, { Part = part, MeshId = meshArg(spec.MeshId), TextureId = meshArg(spec.TextureId), Scale = Vector3.one * scaleValue })
+					end
+				end
+			end
+			rep("SyncResize", list)
+			rep("SyncMesh", meshes)
+			inflight -= 1
+		end)
+		return
+	end
+
+	-- framerate limit (checked before anything is collected, so no update is lost)
+	if LIMITS.SendFPS > 0 then
+		local nowT = os.clock()
+		if nowT - lastSendAt < 1 / LIMITS.SendFPS then return end
+		lastSendAt = nowT
+	end
+
+	local moves = {}
+	local fx = { resize = {}, color = {}, mat = {}, meshNew = {}, meshSet = {}, remove = {} }
+	local function want(part, cf)
+		local last = lastSent[part]
+		if not last or not cf:FuzzyEq(last, 0.01) then
+			lastSent[part] = cf
+			table.insert(moves, { Part = part, CFrame = cf })
+		end
+	end
+	for name, part in pairs(blocks) do
+		if part.Parent then
+			local src = figure:FindFirstChild(name)
+			if src then want(part, src.CFrame * LIMBS[name].rot) end
+		end
+	end
+	local active = {}
+	for _, d in ipairs(HatReanimator.HatCFrameOverride) do
+		if d.Group and not d.Disable and AccSpecs[d.Group] then active[d.Group] = true end
+	end
+	for g, part in pairs(accBlocks) do
+		if part.Parent then want(part, (active[g] and accessoryCFrame(g, false)) or PARK) end
+	end
+	if fxLive then fxCollect(want, fx) end
+
+	if #moves == 0 and #fx.resize == 0 and #fx.color == 0 and #fx.mat == 0
+		and #fx.meshNew == 0 and #fx.meshSet == 0 and #fx.remove == 0 then
+		return
+	end
+
+	inflight += 1
+	task.spawn(function()
+		local calls = {}
+		if #fx.resize > 0 then table.insert(calls, function() rep("SyncResize", fx.resize) end) end
+		if #fx.color > 0 then table.insert(calls, function() rep("SyncColor", fx.color) end) end
+		if #fx.mat > 0 then table.insert(calls, function() rep("SyncMaterial", fx.mat) end) end
+		if #fx.meshNew > 0 then
+			table.insert(calls, function()
+				local list = {}
+				for _, e in ipairs(fx.meshNew) do table.insert(list, { Part = e.block }) end
+				local ok = rep("CreateMeshes", list)
+				for _, e in ipairs(fx.meshNew) do
+					e.style.meshPending = nil
+					if ok then e.style.hasMesh = true end
+				end
+			end)
+		end
+		if #fx.meshSet > 0 then table.insert(calls, function() rep("SyncMesh", fx.meshSet) end) end
+		if #fx.remove > 0 then table.insert(calls, function() rep("Remove", fx.remove) end) end
+		if #moves > 0 then table.insert(calls, function() rep("SyncMove", moves) end) end
+		runParallel(calls)
+		inflight -= 1
+	end)
+end)
+
+-- parks accessory blocks after StopAll (set by Host.StopAll)
+parkAccessoriesQueued = false
+task.spawn(function()
+	while running do
+		task.wait(0.25)
+		if parkAccessoriesQueued then
+			parkAccessoriesQueued = false
+			local list = {}
+			for _, part in pairs(accBlocks) do
+				if part.Parent then
+					lastSent[part] = PARK
+					table.insert(list, { Part = part, CFrame = PARK })
+				end
+			end
+			rep("SyncMove", list)
+		end
+	end
+end)
+
+function Host.Destroy()
+	running = false
+	fxLive = false
+	pendingToken = nil
+	if _dance then safe("destroy", _dance.Destroy, figure) end
+	if currentMoveset then safe("destroy", currentMoveset.Destroy, figure) end
+	currentMoveset, currentMovesetEntry, currentDance, _dance = nil, nil, nil, nil
+	table.clear(HatReanimator.HatCFrameOverride)
+	auraReset()
+	pcall(extrasDestroy)
+	for _, c in ipairs(inputConns) do c:Disconnect() end
+	for _, c in ipairs(guiConns) do c:Disconnect() end
+	if chatConn then chatConn:Disconnect() end
+	pcall(function() RunService:UnbindFromRenderStep("F3XHostJump") end)
+	MovesetSound:Destroy()
+	DanceSound:Destroy()
+	gui:Destroy()
+	moveGui:Destroy()
+	hiddenGui:Destroy()
+	realHum.WalkSpeed, realHum.JumpPower, realHum.JumpHeight = Host.saved.ws, Host.saved.jp, Host.saved.jh
+	camera.CameraSubject = Host.saved.subject or realHum
+	camera.CameraType = Enum.CameraType.Custom
+
+	local list = {}
+	for _, part in pairs(blocks) do if part.Parent then table.insert(list, part) end end
+	for _, part in pairs(accBlocks) do if part.Parent then table.insert(list, part) end end
+	for _, p in ipairs(fxTrack) do
+		local st = fxState[p]
+		if st and st.block and st.block.Parent then table.insert(list, st.block) end
+	end
+	for _, pool in pairs(fxPool) do
+		for _, b in ipairs(pool) do if b.Parent then table.insert(list, b) end end
+	end
+	if #list > 0 then pcall(call, "Remove", list) end
+	table.clear(blocks)
+	table.clear(accBlocks)
+	table.clear(fxTrack)
+	for _, pool in pairs(fxPool) do table.clear(pool) end
+	if figure then figure:Destroy() end
+	if getgenv().F3XHost == Host then getgenv().F3XHost = nil end
+end
+
+getgenv().F3XHost = Host
+
+local names = Host.List()
+Log("movesets: " .. #names.Movesets .. "  dances: " .. #names.Dances)
+if #names.Movesets == 0 and #names.Dances == 0 then
+	Log("NOTHING LOADED. Check the UhhhhhhReanim folder in your executor workspace.")
+end
+
+return Host
